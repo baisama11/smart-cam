@@ -1,0 +1,9 @@
+# Python 缓存
+__pycache__/
+*.pyc
+# 视频和图片文件
+*.mp4
+*.jpg
+*.h264
+# 日志文件
+*.log

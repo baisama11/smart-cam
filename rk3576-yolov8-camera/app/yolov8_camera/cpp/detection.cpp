@@ -4,12 +4,14 @@
 
 #include <cstdio>
 
+// 释放 RKNN 模型上下文和后处理用的类别表。
 Detector::~Detector()
 {
     release_yolov8_model(&context_);
     deinit_post_process();
 }
 
+// 从当前工作目录加载类别表，并初始化指定的 RKNN 模型。
 bool Detector::open(const char* model_path)
 {
     if (init_post_process() != 0) {
@@ -23,6 +25,8 @@ bool Detector::open(const char* model_path)
     return true;
 }
 
+// 调用 Model Zoo 做推理和后处理，再用还原后的坐标原地画框。
+// report_objects 控制是否在终端打印检测结果。
 bool Detector::detect_and_draw(image_buffer_t& image, bool report_objects)
 {
     object_detect_result_list detections{};

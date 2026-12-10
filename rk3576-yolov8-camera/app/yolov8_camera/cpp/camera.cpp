@@ -14,6 +14,7 @@
 
 namespace {
 
+// 重试被信号打断的 ioctl，其余错误交给调用方处理。
 int camera_ioctl(int fd, unsigned long request, void* value)
 {
     int result;
@@ -23,6 +24,7 @@ int camera_ioctl(int fd, unsigned long request, void* value)
     return result;
 }
 
+// 把定点颜色计算结果缩回 8 位，并限制到 0～255。
 unsigned char rgb_channel(int value)
 {
     return static_cast<unsigned char>(std::min(255, std::max(0, value >> 8)));
@@ -30,6 +32,7 @@ unsigned char rgb_channel(int value)
 
 }  // namespace
 
+// 先停止采集，再解除 mmap 映射并关闭设备。
 Camera::~Camera()
 {
     if (streaming_) {
@@ -43,6 +46,7 @@ Camera::~Camera()
     }
 }
 
+// 探测采集能力、协商 NV12、映射并入队缓冲区，最后启动采集。
 bool Camera::open(const char* device)
 {
     fd_ = ::open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -208,6 +212,8 @@ bool Camera::read(image_buffer_t& image)
     return true;
 }
 
+// 按相机的行步长读取 NV12 的 Y 和 UV，写出紧密排列的 RGB。
+// 每组 U、V 色度值由一个 2×2 像素块共享。
 void Camera::convert_rgb(const unsigned char* nv12)
 {
     const int y_scale = full_range_ ? 256 : 298;

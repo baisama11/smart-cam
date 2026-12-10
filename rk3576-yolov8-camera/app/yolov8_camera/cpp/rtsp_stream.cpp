@@ -35,6 +35,7 @@ struct OverlayState {
     bool failed;
 };
 
+// 把 GStreamer 的 RGB 帧交给检测器画框，并处理行尾填充。
 bool draw_frame(GstVideoFrame& frame, OverlayState& state)
 {
     const int width = GST_VIDEO_FRAME_WIDTH(&frame);
@@ -75,6 +76,7 @@ bool draw_frame(GstVideoFrame& frame, OverlayState& state)
     return true;
 }
 
+// 取得视频格式并把缓冲区映射为可写帧，画完框后解除映射。
 bool paint_buffer(GstPad* pad, GstPadProbeInfo* probe, OverlayState& state)
 {
     GstCaps* caps = gst_pad_get_current_caps(pad);
@@ -99,6 +101,7 @@ bool paint_buffer(GstPad* pad, GstPadProbeInfo* probe, OverlayState& state)
     return drawn;
 }
 
+// 在编码前拦截每帧做检测。处理失败时丢弃该帧并向管道报告错误。
 GstPadProbeReturn overlay_probe(GstPad* pad, GstPadProbeInfo* probe, gpointer user_data)
 {
     auto& state = *static_cast<OverlayState*>(user_data);
@@ -115,6 +118,7 @@ GstPadProbeReturn overlay_probe(GstPad* pad, GstPadProbeInfo* probe, gpointer us
     return GST_PAD_PROBE_DROP;
 }
 
+// 给新建的 RTSP 管道设置相机设备，并挂上逐帧检测回调。
 void configure_media(GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer user_data)
 {
     const auto& config = *static_cast<const StreamConfig*>(user_data);
@@ -135,6 +139,7 @@ void configure_media(GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer user_da
     gst_object_unref(pipeline);
 }
 
+// 收到停止信号时退出 GStreamer 主循环，交给调用方释放服务资源。
 gboolean quit_loop(gpointer data)
 {
     g_main_loop_quit(static_cast<GMainLoop*>(data));
@@ -143,6 +148,7 @@ gboolean quit_loop(gpointer data)
 
 }  // namespace
 
+// 启动 8554 端口的 RTSP 服务，把相机、检测和 H.264 编码管道挂载到 /camera。
 bool run_rtsp_stream(const char* device, const std::shared_ptr<Detector>& detector)
 {
     GError* error = nullptr;

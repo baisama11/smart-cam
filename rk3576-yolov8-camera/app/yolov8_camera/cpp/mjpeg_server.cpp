@@ -35,11 +35,13 @@ struct Socket {
     const int fd;
 };
 
+// 收到退出信号时只设置标志，等待服务循环退出。
 void stop_server(int)
 {
     stopping = 1;
 }
 
+// 发送完整的数据段，处理 TCP 单次 send 只写出一部分的情况。
 bool send_bytes(int fd, const void* data, std::size_t size)
 {
     const auto* bytes = static_cast<const char*>(data);
@@ -57,11 +59,13 @@ bool send_bytes(int fd, const void* data, std::size_t size)
     return size == 0;
 }
 
+// 发送 HTTP 响应文本，用于状态行、响应头和页面内容。
 bool send_text(int fd, const char* message)
 {
     return send_bytes(fd, message, std::strlen(message));
 }
 
+// 读取 GET 请求头并提取路径。请求不完整或格式不符时返回空字符串。
 std::string get_request_path(int fd)
 {
     std::string request;
@@ -156,6 +160,7 @@ void serve_client(int client, const char* device, Detector& detector)
 
 }  // namespace
 
+// 监听 8080 端口，逐个处理浏览器连接，收到退出信号后关闭。
 bool run_mjpeg_server(const char* device, Detector& detector)
 {
     const Socket listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));

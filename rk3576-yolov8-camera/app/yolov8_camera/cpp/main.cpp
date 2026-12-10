@@ -13,6 +13,8 @@
 
 namespace {
 
+// 读取一张图片或从相机取一帧，检测并画框后保存为 out.png。
+// 文件输入的像素由这里释放。相机输入的像素由 Camera 管理。
 bool detect_and_save(const char* input, bool camera_input, Detector& detector)
 {
     image_buffer_t image{};
@@ -38,6 +40,7 @@ bool detect_and_save(const char* input, bool camera_input, Detector& detector)
 
 }  // namespace
 
+// 解析模型和输入参数，初始化一次检测器，再进入单帧或推流模式。
 int main(int argc, char** argv)
 {
     const bool mjpeg = argc == 4 && std::strcmp(argv[3], "--mjpeg") == 0;

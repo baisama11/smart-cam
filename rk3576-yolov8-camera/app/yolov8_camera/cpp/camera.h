@@ -2,8 +2,15 @@
 
 #include "common.h"
 
+#include <chrono>
 #include <cstddef>
 #include <vector>
+
+// 这里单独计量 poll 等待和像素转换，便于区分相机供帧与 CPU 处理。
+struct CameraFrameTiming {
+    std::chrono::steady_clock::duration wait{};
+    std::chrono::steady_clock::duration conversion{};
+};
 
 class Camera {
 public:
@@ -14,7 +21,7 @@ public:
 
     bool open(const char* device);
     // The RGB buffer stays valid until the next read or until the Camera is destroyed.
-    bool read(image_buffer_t& image);
+    bool read(image_buffer_t& image, CameraFrameTiming* timing = nullptr);
 
 private:
     struct Buffer {

@@ -160,10 +160,18 @@ bool Camera::open(const char* device)
     return true;
 }
 
-bool Camera::read(image_buffer_t& image)
+// 等待并取出一帧，转换成 RGB 后把原始缓冲区归还给驱动。
+// 输出借用 Camera 的 RGB 内存，下次取帧会覆盖其中的像素。
+bool Camera::read(image_buffer_t& image, CameraFrameTiming* timing)
 {
+    using Clock = std::chrono::steady_clock;
+
     pollfd ready{fd_, POLLIN, 0};
+    const auto wait_started = Clock::now();
     const int result = poll(&ready, 1, 3000);
+    if (timing) {
+        timing->wait = Clock::now() - wait_started;
+    }
     if (result <= 0 || !(ready.revents & POLLIN)) {
         if (result == 0) {
             std::fprintf(stderr, "Timed out waiting for a camera frame\n");
@@ -197,7 +205,11 @@ bool Camera::read(image_buffer_t& image)
     const bool valid = !(buffer.flags & V4L2_BUF_FLAG_ERROR) &&
                        used <= mapped.size && offset <= used && used - offset >= required;
     if (valid) {
+        const auto conversion_started = Clock::now();
         convert_rgb(static_cast<const unsigned char*>(mapped.address) + offset);
+        if (timing) {
+            timing->conversion = Clock::now() - conversion_started;
+        }
     }
     if (camera_ioctl(fd_, VIDIOC_QBUF, &buffer) < 0) {
         std::perror("VIDIOC_QBUF");

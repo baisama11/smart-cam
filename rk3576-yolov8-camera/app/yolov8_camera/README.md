@@ -12,6 +12,18 @@
 
 程序请求 ISP 的 1280×720 NV12 输出，以驱动实际返回的分辨率为准。节点编号变化时，用 `v4l2-ctl --list-devices` 查找 `rkisp_mainpath` 对应的设备。
 
+## 对比 CPU 和 RGA 转色
+
+普通运行时会尝试用 RGA 将 NV12 转成 RGB。板端终端出现 `[camera] NV12 -> RGB: RGA`，表示硬件已成功转换一帧。如果硬件路径不可用，程序会说明原因并继续用 CPU 转色。
+
+做对照时，先用相同的分辨率和场景跑普通版本，再用下面的命令重启，单独把采集转色切回 CPU。
+
+```sh
+YOLOV8_COLOR_CONVERT=cpu ./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg
+```
+
+对比板端 `[perf]` 的 `nv12_to_rgb` 和 FPS，并检查浏览器画面的颜色。
+
 ## 单帧验证
 
 下面的命令分别用测试图片和摄像头取一帧检测。每次输出都保存为 `out.png`。

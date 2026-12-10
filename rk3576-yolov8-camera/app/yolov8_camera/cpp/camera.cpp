@@ -1,5 +1,7 @@
 #include "camera.h"
 
+#include "im2d.h"
+
 #include <fcntl.h>
 #include <linux/videodev2.h>
 #include <poll.h>
@@ -10,6 +12,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -32,23 +36,45 @@ unsigned char rgb_channel(int value)
 
 }  // namespace
 
-// 先停止采集，再解除 mmap 映射并关闭设备。
+/**
+ * @brief 停止采集，释放 RGA 导入资源，再解除 mmap 映射并关闭相机。
+ */
 Camera::~Camera()
+{
+    close();
+}
+
+/**
+ * @brief 关闭当前采集并恢复到可重新打开相机的状态。
+ */
+void Camera::close()
 {
     if (streaming_) {
         camera_ioctl(fd_, VIDIOC_STREAMOFF, &type_);
     }
+    release_rga_conversion();
     for (const auto& buffer : buffers_) {
         munmap(buffer.address, buffer.size);
     }
+    buffers_.clear();
     if (fd_ >= 0) {
-        close(fd_);
+        ::close(fd_);
+        fd_ = -1;
     }
+    streaming_ = false;
+    timed_out_ = false;
+    rga_reported_ = false;
 }
 
-// 探测采集能力、协商 NV12、映射并入队缓冲区，最后启动采集。
+/**
+ * @brief 关闭上一次采集后，重新配置 NV12 缓冲区和 RGA 并启动采集。
+ *
+ * @param[in] device V4L2 设备路径，例如 /dev/video11。
+ * @return 采集启动成功返回 true，配置或开流失败时返回 false。
+ */
 bool Camera::open(const char* device)
 {
+    close();
     fd_ = ::open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) {
         std::perror(device);
@@ -145,12 +171,13 @@ bool Camera::open(const char* device)
             std::perror("mmap");
             return false;
         }
-        buffers_.push_back({address, length});
+        buffers_.push_back({address, length, -1, 0});
         if (camera_ioctl(fd_, VIDIOC_QBUF, &buffer) < 0) {
             std::perror("VIDIOC_QBUF");
             return false;
         }
     }
+    init_rga_conversion();
     if (camera_ioctl(fd_, VIDIOC_STREAMON, &type_) < 0) {
         std::perror("VIDIOC_STREAMON");
         return false;
@@ -160,8 +187,13 @@ bool Camera::open(const char* device)
     return true;
 }
 
-// 等待并取出一帧，转换成 RGB 后把原始缓冲区归还给驱动。
-// 输出借用 Camera 的 RGB 内存，下次取帧会覆盖其中的像素。
+/**
+ * @brief 取出一帧 NV12，转成 RGB 后把原始缓冲区归还给 V4L2。
+ *
+ * @param[out] image RGB 帧描述。像素由 Camera 管理，下次取帧会覆盖。
+ * @param[out] timing 可选的等待及转色耗时。传 nullptr 时跳过记录。
+ * @return 成功得到有效帧时返回 true，等待超时或取帧失败时返回 false。
+ */
 bool Camera::read(image_buffer_t& image, CameraFrameTiming* timing)
 {
     using Clock = std::chrono::steady_clock;
@@ -169,6 +201,7 @@ bool Camera::read(image_buffer_t& image, CameraFrameTiming* timing)
     pollfd ready{fd_, POLLIN, 0};
     const auto wait_started = Clock::now();
     const int result = poll(&ready, 1, 3000);
+    timed_out_ = result == 0;
     if (timing) {
         timing->wait = Clock::now() - wait_started;
     }
@@ -206,7 +239,7 @@ bool Camera::read(image_buffer_t& image, CameraFrameTiming* timing)
                        used <= mapped.size && offset <= used && used - offset >= required;
     if (valid) {
         const auto conversion_started = Clock::now();
-        convert_rgb(static_cast<const unsigned char*>(mapped.address) + offset);
+        convert_rgb(mapped, offset);
         if (timing) {
             timing->conversion = Clock::now() - conversion_started;
         }
@@ -224,9 +257,140 @@ bool Camera::read(image_buffer_t& image, CameraFrameTiming* timing)
     return true;
 }
 
-// 按相机的行步长读取 NV12 的 Y 和 UV，写出紧密排列的 RGB。
-// 每组 U、V 色度值由一个 2×2 像素块共享。
-void Camera::convert_rgb(const unsigned char* nv12)
+/**
+ * @brief 为 RGA 准备可重复使用的 NV12 输入和 RGB 输出缓冲区。
+ *
+ * 采集缓冲区通过 VIDIOC_EXPBUF 导出为 DMA-BUF。所有缓冲区在开流前
+ * 导入一次。导出或导入失败时释放已取得的资源，继续使用 CPU 转色。
+ */
+void Camera::init_rga_conversion()
+{
+    const char* mode = std::getenv("YOLOV8_COLOR_CONVERT");
+    if (mode && std::strcmp(mode, "cpu") == 0) {
+        std::printf("[camera] NV12 -> RGB: CPU (YOLOV8_COLOR_CONVERT=cpu)\n");
+        return;
+    }
+    if (bt709_ && full_range_) {
+        std::fprintf(stderr, "[camera] NV12 -> RGB: CPU (BT.709 full-range input)\n");
+        return;
+    }
+    if (stride_ > std::numeric_limits<int>::max()) {
+        std::fprintf(stderr, "[camera] NV12 -> RGB: CPU (stride too large for RGA)\n");
+        return;
+    }
+
+    rga_rgb_handle_ = importbuffer_virtualaddr(rgb_.data(), static_cast<int>(rgb_.size()));
+    if (!rga_rgb_handle_) {
+        std::fprintf(stderr, "[camera] NV12 -> RGB: CPU (cannot import RGB buffer into RGA)\n");
+        return;
+    }
+    for (std::size_t index = 0; index < buffers_.size(); ++index) {
+        auto& buffer = buffers_[index];
+        if (buffer.size > std::numeric_limits<int>::max()) {
+            std::fprintf(stderr, "[camera] NV12 -> RGB: CPU (capture buffer too large for RGA)\n");
+            release_rga_conversion();
+            return;
+        }
+
+        v4l2_exportbuffer exported{};
+        exported.type = type_;
+        exported.index = static_cast<unsigned int>(index);
+        exported.flags = O_CLOEXEC | O_RDONLY;
+        if (camera_ioctl(fd_, VIDIOC_EXPBUF, &exported) < 0) {
+            std::perror("[camera] VIDIOC_EXPBUF, falling back to CPU conversion");
+            release_rga_conversion();
+            return;
+        }
+        buffer.dma_fd = exported.fd;
+        buffer.rga_handle = importbuffer_fd(buffer.dma_fd, static_cast<int>(buffer.size));
+        if (!buffer.rga_handle) {
+            std::fprintf(stderr, "[camera] NV12 -> RGB: CPU (cannot import capture DMA-BUF into RGA)\n");
+            release_rga_conversion();
+            return;
+        }
+    }
+}
+
+/**
+ * @brief 释放转色占用的 RGA 句柄和采集 DMA-BUF 文件描述符。
+ *
+ * 可清理初始化到一半的资源。先释放 RGA 句柄，再关闭对应的文件描述符。
+ */
+void Camera::release_rga_conversion()
+{
+    if (rga_rgb_handle_) {
+        releasebuffer_handle(rga_rgb_handle_);
+        rga_rgb_handle_ = 0;
+    }
+    for (auto& buffer : buffers_) {
+        if (buffer.rga_handle) {
+            releasebuffer_handle(buffer.rga_handle);
+            buffer.rga_handle = 0;
+        }
+        if (buffer.dma_fd >= 0) {
+            ::close(buffer.dma_fd);
+            buffer.dma_fd = -1;
+        }
+    }
+}
+
+/**
+ * @brief 同步调用 RGA，把一帧 NV12 转成紧密排列的 RGB888。
+ *
+ * @param[in] buffer 已从 V4L2 取出且数据起点与 DMA-BUF 起点一致的帧。
+ * @return 转色完成返回 true，RGA 报错时返回 false。
+ */
+bool Camera::convert_rgb_rga(const Buffer& buffer)
+{
+    const rga_buffer_t source = wrapbuffer_handle(
+        buffer.rga_handle, width_, height_, RK_FORMAT_YCbCr_420_SP, static_cast<int>(stride_), height_);
+    const rga_buffer_t destination = wrapbuffer_handle(rga_rgb_handle_, width_, height_, RK_FORMAT_RGB_888);
+
+    int mode = IM_YUV_TO_RGB_BT601_LIMIT;
+    if (bt709_) {
+        mode = IM_YUV_TO_RGB_BT709_LIMIT;
+    } else if (full_range_) {
+        mode = IM_YUV_TO_RGB_BT601_FULL;
+    }
+    const IM_STATUS result = imcvtcolor(source, destination, source.format, destination.format, mode, 1);
+    if (result != IM_STATUS_SUCCESS) {
+        std::fprintf(stderr, "[camera] RGA conversion failed, falling back to CPU: %s\n", imStrError(result));
+        return false;
+    }
+    return true;
+}
+
+/**
+ * @brief 优先用 RGA 转色，硬件不可用时用 CPU 转色。
+ *
+ * @param[in] buffer 已从 V4L2 取出的 NV12 缓冲区。
+ * @param[in] offset 帧数据相对于缓冲区起点的字节偏移。
+ */
+void Camera::convert_rgb(const Buffer& buffer, std::size_t offset)
+{
+    if (rga_rgb_handle_) {
+        if (offset == 0 && convert_rgb_rga(buffer)) {
+            if (!rga_reported_) {
+                std::printf("[camera] NV12 -> RGB: RGA\n");
+                rga_reported_ = true;
+            }
+            return;
+        }
+        if (offset != 0) {
+            std::fprintf(stderr, "[camera] NV12 -> RGB: CPU (capture buffer has a data offset)\n");
+        }
+        release_rga_conversion();
+    }
+    convert_rgb_cpu(static_cast<const unsigned char*>(buffer.address) + offset);
+}
+
+/**
+ * @brief 逐像素用 CPU 把 NV12 转成紧密排列的 RGB888。
+ *
+ * 每组 U、V 色度值由一个 2×2 像素块共享，输出写入 Camera 的 RGB 缓冲区。
+ * @param[in] nv12 当前帧的 NV12 数据起点。
+ */
+void Camera::convert_rgb_cpu(const unsigned char* nv12)
 {
     const int y_scale = full_range_ ? 256 : 298;
     const int y_offset = full_range_ ? 0 : 16;

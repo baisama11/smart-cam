@@ -24,6 +24,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr unsigned short kPort = 8080;
 constexpr unsigned int kFramesPerReport = 100;
+constexpr unsigned int kMaxCameraRestarts = 3;
 constexpr char kPage[] = "<!doctype html><html lang=en><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'>"
     "<link rel=icon href='data:,'><title>YOLOv8 Camera</title>"
@@ -114,15 +115,43 @@ void serve_stream(int client, const char* device, Detector& detector)
     image_buffer_t image{};
     CameraFrameTiming frame_timing{};
     StreamTiming total{};
+    unsigned int restarts = 0;
+    unsigned int healthy_frames = 0;
+
+    // 只对等待相机超时进行重开。连续输出正常后再恢复重试预算。
+    const auto read_frame = [&] {
+        while (!stopping) {
+            if (camera.read(image, &frame_timing)) {
+                return true;
+            }
+            if (stopping || !camera.timed_out()) {
+                return false;
+            }
+            if (restarts == kMaxCameraRestarts) {
+                std::fprintf(stderr, "[camera] capture still stalled after %u restarts\n", restarts);
+                return false;
+            }
+            healthy_frames = 0;
+            std::fprintf(stderr, "[camera] capture timed out, reopening stream (%u/%u)\n",
+                         ++restarts, kMaxCameraRestarts);
+            if (!camera.open(device)) {
+                return false;
+            }
+        }
+        return false;
+    };
+
     const bool opened = camera.open(device);
     auto window_started = Clock::now();
-    if (!opened || !camera.read(image, &frame_timing)) {
+    if (!opened || !read_frame()) {
         send_text(client, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return;
     }
 
     std::unique_ptr<void, decltype(&tjDestroy)> encoder(tjInitCompress(), tjDestroy);
-    const auto capacity = tjBufSize(image.width, image.height, TJSAMP_420);
+    const int width = image.width;
+    const int height = image.height;
+    const auto capacity = tjBufSize(width, height, TJSAMP_420);
     if (!encoder || capacity > static_cast<unsigned long>(std::numeric_limits<int>::max())) {
         std::fprintf(stderr, "Cannot initialize the JPEG encoder\n");
         send_text(client, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
@@ -140,6 +169,10 @@ void serve_stream(int client, const char* device, Detector& detector)
         return;
     }
     do {
+        if (image.width != width || image.height != height) {
+            std::fprintf(stderr, "[camera] resolution changed after reopening; reconnect to preview\n");
+            return;
+        }
         const auto detection_started = Clock::now();
         if (stopping || !detector.detect_and_draw(image, false)) {
             return;
@@ -164,6 +197,10 @@ void serve_stream(int client, const char* device, Detector& detector)
         // 只累计成功发送的帧。FPS 按整段时间算，包含阶段之间的开销。
         const auto sent_at = Clock::now();
         ++total.frames;
+        if (++healthy_frames == kFramesPerReport) {
+            restarts = 0;
+            healthy_frames = 0;
+        }
         total.camera_wait += frame_timing.wait;
         total.conversion += frame_timing.conversion;
         total.detection += encoding_started - detection_started;
@@ -183,7 +220,7 @@ void serve_stream(int client, const char* device, Detector& detector)
             total = StreamTiming{};
             window_started = sent_at;
         }
-    } while (!stopping && camera.read(image, &frame_timing));
+    } while (read_frame());
 }
 
 // 按请求路径返回预览页面、打开 MJPEG 流，或返回 404。

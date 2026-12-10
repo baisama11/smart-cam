@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -19,7 +20,10 @@
 
 namespace {
 
+using Clock = std::chrono::steady_clock;
+
 constexpr unsigned short kPort = 8080;
+constexpr unsigned int kFramesPerReport = 100;
 constexpr char kPage[] = "<!doctype html><html lang=en><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'>"
     "<link rel=icon href='data:,'><title>YOLOv8 Camera</title>"
@@ -88,11 +92,31 @@ std::string get_request_path(int fd)
     return {};
 }
 
+struct StreamTiming {
+    unsigned int frames = 0;
+    Clock::duration camera_wait{};
+    Clock::duration conversion{};
+    Clock::duration detection{};
+    Clock::duration encoding{};
+    Clock::duration sending{};
+};
+
+double average_ms(Clock::duration elapsed, unsigned int frames)
+{
+    return std::chrono::duration<double, std::milli>(elapsed).count() / frames;
+}
+
+// 为当前浏览器连接打开相机，并复用同一个 JPEG 编码器和输出缓冲区。
+// 依次取帧、检测画框、编码，再把每张 JPEG 作为一个 HTTP 分段发送。
 void serve_stream(int client, const char* device, Detector& detector)
 {
     Camera camera;
     image_buffer_t image{};
-    if (!camera.open(device) || !camera.read(image)) {
+    CameraFrameTiming frame_timing{};
+    StreamTiming total{};
+    const bool opened = camera.open(device);
+    auto window_started = Clock::now();
+    if (!opened || !camera.read(image, &frame_timing)) {
         send_text(client, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return;
     }
@@ -116,9 +140,11 @@ void serve_stream(int client, const char* device, Detector& detector)
         return;
     }
     do {
+        const auto detection_started = Clock::now();
         if (stopping || !detector.detect_and_draw(image, false)) {
             return;
         }
+        const auto encoding_started = Clock::now();
         unsigned char* output = jpeg.get();
         unsigned long size = capacity;
         if (tjCompress2(encoder.get(), image.virt_addr, image.width, 0, image.height, TJPF_RGB,
@@ -127,14 +153,40 @@ void serve_stream(int client, const char* device, Detector& detector)
             return;
         }
 
+        const auto encoding_finished = Clock::now();
         char header[128];
         std::snprintf(header, sizeof(header), "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n", size);
+        const auto sending_started = Clock::now();
         if (!send_text(client, header) || !send_bytes(client, output, size) || !send_text(client, "\r\n")) {
             return;
         }
-    } while (!stopping && camera.read(image));
+
+        // 只累计成功发送的帧。FPS 按整段时间算，包含阶段之间的开销。
+        const auto sent_at = Clock::now();
+        ++total.frames;
+        total.camera_wait += frame_timing.wait;
+        total.conversion += frame_timing.conversion;
+        total.detection += encoding_started - detection_started;
+        total.encoding += encoding_finished - encoding_started;
+        total.sending += sent_at - sending_started;
+        if (total.frames == kFramesPerReport) {
+            const double seconds = std::chrono::duration<double>(sent_at - window_started).count();
+            std::printf("[perf] %u frames | %.1f FPS | avg ms: camera_wait %.2f, nv12_to_rgb %.2f, "
+                        "detect_draw %.2f, jpeg %.2f, send %.2f\n",
+                        total.frames, total.frames / seconds,
+                        average_ms(total.camera_wait, total.frames),
+                        average_ms(total.conversion, total.frames),
+                        average_ms(total.detection, total.frames),
+                        average_ms(total.encoding, total.frames),
+                        average_ms(total.sending, total.frames));
+            std::fflush(stdout);
+            total = StreamTiming{};
+            window_started = sent_at;
+        }
+    } while (!stopping && camera.read(image, &frame_timing));
 }
 
+// 按请求路径返回预览页面、打开 MJPEG 流，或返回 404。
 void serve_client(int client, const char* device, Detector& detector)
 {
     const timeval timeout{2, 0};

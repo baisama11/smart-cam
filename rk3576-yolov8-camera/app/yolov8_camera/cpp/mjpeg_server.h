@@ -2,4 +2,4 @@
 
 class Detector;
 
-bool run_mjpeg_server(const char* device, Detector& detector);
+bool run_mjpeg_server(const char *device, Detector &detector);

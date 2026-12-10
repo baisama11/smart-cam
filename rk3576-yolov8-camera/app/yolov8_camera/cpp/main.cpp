@@ -15,12 +15,14 @@ namespace {
 
 // 读取一张图片或从相机取一帧，检测并画框后保存为 out.png。
 // 文件输入的像素由这里释放。相机输入的像素由 Camera 管理。
-bool detect_and_save(const char* input, bool camera_input, Detector& detector)
+bool detect_and_save(const char *input, bool camera_input, Detector &detector)
 {
     image_buffer_t image{};
     Camera camera;
-    const bool loaded = camera_input ? camera.open(input) && camera.read(image) : read_image(input, &image) == 0;
-    std::unique_ptr<unsigned char, decltype(&std::free)> pixels(camera_input ? nullptr : image.virt_addr, std::free);
+    const bool loaded =
+        camera_input ? camera.open(input) && camera.read(image) : read_image(input, &image) == 0;
+    std::unique_ptr<unsigned char, decltype(&std::free)> pixels(
+        camera_input ? nullptr : image.virt_addr, std::free);
     if (!loaded || !image.virt_addr || image.format != IMAGE_FORMAT_RGB888) {
         std::fprintf(stderr, "Cannot load an RGB image from %s\n", input);
         return false;
@@ -38,15 +40,17 @@ bool detect_and_save(const char* input, bool camera_input, Detector& detector)
     return true;
 }
 
-}  // namespace
+} // namespace
 
 // 解析模型和输入参数，初始化一次检测器，再进入单帧或推流模式。
-int main(int argc, char** argv)
+int main(int argc, char **argv)
 {
     const bool mjpeg = argc == 4 && std::strcmp(argv[3], "--mjpeg") == 0;
     const bool rtsp = argc == 4 && std::strcmp(argv[3], "--rtsp") == 0;
     if (argc != 3 && !mjpeg && !rtsp) {
-        std::fprintf(stderr, "Usage: %s <model.rknn> </dev/videoN or image path> [--mjpeg]\n", argv[0]);
+        std::fprintf(stderr,
+                     "Usage: %s <model.rknn> </dev/videoN or image path> [--mjpeg|--rtsp]\n",
+                     argv[0]);
         return EXIT_FAILURE;
     }
 
@@ -57,7 +61,8 @@ int main(int argc, char** argv)
     }
 #ifndef ENABLE_RTSP
     if (rtsp) {
-        std::fprintf(stderr, "This build uses --mjpeg. Rebuild with -DENABLE_RTSP=ON for --rtsp.\n");
+        std::fprintf(stderr,
+                     "This build uses --mjpeg. Rebuild with -DENABLE_RTSP=ON for --rtsp.\n");
         return EXIT_FAILURE;
     }
 #endif

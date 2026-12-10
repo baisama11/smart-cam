@@ -22,7 +22,6 @@ bash build-linux.sh -t rk3576 -a aarch64 -d yolov8_camera
 
 ## 上游参考
 
-- [Model Zoo YOLOv8 原始说明](docs/model-zoo-yolov8/README.md)
 - [Model Zoo 中文编译指南](docs/Compilation_Environment_Setup_Guide_CN.md)
 - [Model Zoo 英文编译指南](docs/Compilation_Environment_Setup_Guide.md)
 

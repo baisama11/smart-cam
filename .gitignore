@@ -5,5 +5,7 @@ __pycache__/
 *.mp4
 *.jpg
 *.h264
+# 模型测试图需要入库，不受上面的 *.jpg 影响
+!rk3576-yolov8-camera/app/yolov8_camera/model/bus.jpg
 # 日志文件
 *.log

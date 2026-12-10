@@ -25,7 +25,8 @@ using Clock = std::chrono::steady_clock;
 constexpr unsigned short kPort = 8080;
 constexpr unsigned int kFramesPerReport = 100;
 constexpr unsigned int kMaxCameraRestarts = 3;
-constexpr char kPage[] = "<!doctype html><html lang=en><meta charset=utf-8>"
+constexpr char kPage[] =
+    "<!doctype html><html lang=en><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'>"
     "<link rel=icon href='data:,'><title>YOLOv8 Camera</title>"
     "<body><img src='/stream.mjpg' alt='Camera preview' style='max-width:100%;height:auto'></body></html>";
@@ -33,10 +34,16 @@ constexpr char kPage[] = "<!doctype html><html lang=en><meta charset=utf-8>"
 volatile std::sig_atomic_t stopping = 0;
 
 struct Socket {
-    explicit Socket(int value) : fd(value) {}
-    ~Socket() { if (fd >= 0) close(fd); }
-    Socket(const Socket&) = delete;
-    Socket& operator=(const Socket&) = delete;
+    explicit Socket(int value) : fd(value)
+    {
+    }
+    ~Socket()
+    {
+        if (fd >= 0)
+            close(fd);
+    }
+    Socket(const Socket &) = delete;
+    Socket &operator=(const Socket &) = delete;
     const int fd;
 };
 
@@ -47,9 +54,9 @@ void stop_server(int)
 }
 
 // 发送完整的数据段，处理 TCP 单次 send 只写出一部分的情况。
-bool send_bytes(int fd, const void* data, std::size_t size)
+bool send_bytes(int fd, const void *data, std::size_t size)
 {
-    const auto* bytes = static_cast<const char*>(data);
+    const auto *bytes = static_cast<const char *>(data);
     while (size > 0 && !stopping) {
         const auto sent = send(fd, bytes, size, MSG_NOSIGNAL);
         if (sent < 0 && errno == EINTR) {
@@ -65,7 +72,7 @@ bool send_bytes(int fd, const void* data, std::size_t size)
 }
 
 // 发送 HTTP 响应文本，用于状态行、响应头和页面内容。
-bool send_text(int fd, const char* message)
+bool send_text(int fd, const char *message)
 {
     return send_bytes(fd, message, std::strlen(message));
 }
@@ -109,7 +116,7 @@ double average_ms(Clock::duration elapsed, unsigned int frames)
 
 // 为当前浏览器连接打开相机，并复用同一个 JPEG 编码器和输出缓冲区。
 // 依次取帧、检测画框、编码，再把每张 JPEG 作为一个 HTTP 分段发送。
-void serve_stream(int client, const char* device, Detector& detector)
+void serve_stream(int client, const char *device, Detector &detector)
 {
     Camera camera;
     image_buffer_t image{};
@@ -128,7 +135,8 @@ void serve_stream(int client, const char* device, Detector& detector)
                 return false;
             }
             if (restarts == kMaxCameraRestarts) {
-                std::fprintf(stderr, "[camera] capture still stalled after %u restarts\n", restarts);
+                std::fprintf(stderr, "[camera] capture still stalled after %u restarts\n",
+                             restarts);
                 return false;
             }
             healthy_frames = 0;
@@ -144,7 +152,9 @@ void serve_stream(int client, const char* device, Detector& detector)
     const bool opened = camera.open(device);
     auto window_started = Clock::now();
     if (!opened || !read_frame()) {
-        send_text(client, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        send_text(
+            client,
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return;
     }
 
@@ -154,13 +164,18 @@ void serve_stream(int client, const char* device, Detector& detector)
     const auto capacity = tjBufSize(width, height, TJSAMP_420);
     if (!encoder || capacity > static_cast<unsigned long>(std::numeric_limits<int>::max())) {
         std::fprintf(stderr, "Cannot initialize the JPEG encoder\n");
-        send_text(client, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        send_text(
+            client,
+            "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return;
     }
-    std::unique_ptr<unsigned char, decltype(&tjFree)> jpeg(tjAlloc(static_cast<int>(capacity)), tjFree);
+    std::unique_ptr<unsigned char, decltype(&tjFree)> jpeg(tjAlloc(static_cast<int>(capacity)),
+                                                           tjFree);
     if (!jpeg) {
         std::fprintf(stderr, "Cannot allocate the JPEG output buffer\n");
-        send_text(client, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        send_text(
+            client,
+            "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
         return;
     }
 
@@ -170,7 +185,8 @@ void serve_stream(int client, const char* device, Detector& detector)
     }
     do {
         if (image.width != width || image.height != height) {
-            std::fprintf(stderr, "[camera] resolution changed after reopening; reconnect to preview\n");
+            std::fprintf(stderr,
+                         "[camera] resolution changed after reopening; reconnect to preview\n");
             return;
         }
         const auto detection_started = Clock::now();
@@ -178,7 +194,7 @@ void serve_stream(int client, const char* device, Detector& detector)
             return;
         }
         const auto encoding_started = Clock::now();
-        unsigned char* output = jpeg.get();
+        unsigned char *output = jpeg.get();
         unsigned long size = capacity;
         if (tjCompress2(encoder.get(), image.virt_addr, image.width, 0, image.height, TJPF_RGB,
                         &output, &size, TJSAMP_420, 80, TJFLAG_NOREALLOC | TJFLAG_FASTDCT) < 0) {
@@ -188,9 +204,11 @@ void serve_stream(int client, const char* device, Detector& detector)
 
         const auto encoding_finished = Clock::now();
         char header[128];
-        std::snprintf(header, sizeof(header), "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n", size);
+        std::snprintf(header, sizeof(header),
+                      "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %lu\r\n\r\n", size);
         const auto sending_started = Clock::now();
-        if (!send_text(client, header) || !send_bytes(client, output, size) || !send_text(client, "\r\n")) {
+        if (!send_text(client, header) || !send_bytes(client, output, size) ||
+            !send_text(client, "\r\n")) {
             return;
         }
 
@@ -208,14 +226,13 @@ void serve_stream(int client, const char* device, Detector& detector)
         total.sending += sent_at - sending_started;
         if (total.frames == kFramesPerReport) {
             const double seconds = std::chrono::duration<double>(sent_at - window_started).count();
-            std::printf("[perf] %u frames | %.1f FPS | avg ms: camera_wait %.2f, nv12_to_rgb %.2f, "
-                        "detect_draw %.2f, jpeg %.2f, send %.2f\n",
-                        total.frames, total.frames / seconds,
-                        average_ms(total.camera_wait, total.frames),
-                        average_ms(total.conversion, total.frames),
-                        average_ms(total.detection, total.frames),
-                        average_ms(total.encoding, total.frames),
-                        average_ms(total.sending, total.frames));
+            std::printf(
+                "[perf] %u frames | %.1f FPS | avg ms: camera_wait %.2f, nv12_to_rgb %.2f, "
+                "detect_draw %.2f, jpeg %.2f, send %.2f\n",
+                total.frames, total.frames / seconds, average_ms(total.camera_wait, total.frames),
+                average_ms(total.conversion, total.frames),
+                average_ms(total.detection, total.frames), average_ms(total.encoding, total.frames),
+                average_ms(total.sending, total.frames));
             std::fflush(stdout);
             total = StreamTiming{};
             window_started = sent_at;
@@ -224,7 +241,7 @@ void serve_stream(int client, const char* device, Detector& detector)
 }
 
 // 按请求路径返回预览页面、打开 MJPEG 流，或返回 404。
-void serve_client(int client, const char* device, Detector& detector)
+void serve_client(int client, const char *device, Detector &detector)
 {
     const timeval timeout{2, 0};
     if (setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
@@ -235,22 +252,25 @@ void serve_client(int client, const char* device, Detector& detector)
     const auto path = get_request_path(client);
     if (path == "/") {
         char header[160];
-        std::snprintf(header, sizeof(header), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                      "Connection: close\r\nContent-Length: %zu\r\n\r\n", sizeof(kPage) - 1);
+        std::snprintf(header, sizeof(header),
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                      "Connection: close\r\nContent-Length: %zu\r\n\r\n",
+                      sizeof(kPage) - 1);
         if (send_text(client, header)) {
             send_text(client, kPage);
         }
     } else if (path == "/stream.mjpg") {
         serve_stream(client, device, detector);
     } else {
-        send_text(client, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        send_text(client,
+                  "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     }
 }
 
-}  // namespace
+} // namespace
 
 // 监听 8080 端口，逐个处理浏览器连接，收到退出信号后关闭。
-bool run_mjpeg_server(const char* device, Detector& detector)
+bool run_mjpeg_server(const char *device, Detector &detector)
 {
     const Socket listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (listener.fd < 0) {
@@ -266,7 +286,7 @@ bool run_mjpeg_server(const char* device, Detector& detector)
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(kPort);
-    if (bind(listener.fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0 ||
+    if (bind(listener.fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0 ||
         listen(listener.fd, 4) < 0) {
         std::perror("Cannot listen on TCP port 8080");
         return false;

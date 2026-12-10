@@ -19,7 +19,7 @@
 namespace {
 
 // 重试被信号打断的 ioctl，其余错误交给调用方处理。
-int camera_ioctl(int fd, unsigned long request, void* value)
+int camera_ioctl(int fd, unsigned long request, void *value)
 {
     int result;
     do {
@@ -34,7 +34,7 @@ unsigned char rgb_channel(int value)
     return static_cast<unsigned char>(std::min(255, std::max(0, value >> 8)));
 }
 
-}  // namespace
+} // namespace
 
 /**
  * @brief 停止采集，释放 RGA 导入资源，再解除 mmap 映射并关闭相机。
@@ -53,7 +53,7 @@ void Camera::close()
         camera_ioctl(fd_, VIDIOC_STREAMOFF, &type_);
     }
     release_rga_conversion();
-    for (const auto& buffer : buffers_) {
+    for (const auto &buffer : buffers_) {
         munmap(buffer.address, buffer.size);
     }
     buffers_.clear();
@@ -72,7 +72,7 @@ void Camera::close()
  * @param[in] device V4L2 设备路径，例如 /dev/video11。
  * @return 采集启动成功返回 true，配置或开流失败时返回 false。
  */
-bool Camera::open(const char* device)
+bool Camera::open(const char *device)
 {
     close();
     fd_ = ::open(device, O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -86,8 +86,8 @@ bool Camera::open(const char* device)
         std::perror("VIDIOC_QUERYCAP");
         return false;
     }
-    const auto caps = capability.capabilities & V4L2_CAP_DEVICE_CAPS
-                          ? capability.device_caps : capability.capabilities;
+    const auto caps = capability.capabilities & V4L2_CAP_DEVICE_CAPS ? capability.device_caps
+                                                                     : capability.capabilities;
     multiplanar_ = (caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE) != 0;
     if (!(caps & V4L2_CAP_STREAMING) || (!multiplanar_ && !(caps & V4L2_CAP_VIDEO_CAPTURE))) {
         std::fprintf(stderr, "%s does not support V4L2 streaming capture\n", device);
@@ -113,8 +113,8 @@ bool Camera::open(const char* device)
         return false;
     }
 
-    const auto& single = format.fmt.pix;
-    const auto& multi = format.fmt.pix_mp;
+    const auto &single = format.fmt.pix;
+    const auto &multi = format.fmt.pix_mp;
     const auto width = multiplanar_ ? multi.width : single.width;
     const auto height = multiplanar_ ? multi.height : single.height;
     const auto fourcc = multiplanar_ ? multi.pixelformat : single.pixelformat;
@@ -123,16 +123,17 @@ bool Camera::open(const char* device)
     const auto quantization = multiplanar_ ? multi.quantization : single.quantization;
     stride_ = multiplanar_ ? multi.plane_fmt[0].bytesperline : single.bytesperline;
     const std::size_t size = static_cast<std::size_t>(width) * height * 3;
-    if (fourcc != V4L2_PIX_FMT_NV12 || (multiplanar_ && multi.num_planes != 1) ||
-        width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 ||
-        stride_ < width || size > std::numeric_limits<int>::max()) {
+    if (fourcc != V4L2_PIX_FMT_NV12 || (multiplanar_ && multi.num_planes != 1) || width == 0 ||
+        height == 0 || width % 2 != 0 || height % 2 != 0 || stride_ < width ||
+        size > std::numeric_limits<int>::max()) {
         std::fprintf(stderr, "%s did not negotiate a supported packed NV12 format\n", device);
         return false;
     }
     width_ = static_cast<int>(width);
     height_ = static_cast<int>(height);
-    full_range_ = quantization == V4L2_QUANTIZATION_FULL_RANGE ||
-                  (quantization == V4L2_QUANTIZATION_DEFAULT && color_space == V4L2_COLORSPACE_JPEG);
+    full_range_ =
+        quantization == V4L2_QUANTIZATION_FULL_RANGE ||
+        (quantization == V4L2_QUANTIZATION_DEFAULT && color_space == V4L2_COLORSPACE_JPEG);
     bt709_ = ycbcr == V4L2_YCBCR_ENC_709 ||
              (ycbcr == V4L2_YCBCR_ENC_DEFAULT && color_space == V4L2_COLORSPACE_REC709);
     rgb_.resize(size);
@@ -166,7 +167,7 @@ bool Camera::open(const char* device)
         }
         const auto length = multiplanar_ ? plane.length : buffer.length;
         const auto offset = multiplanar_ ? plane.m.mem_offset : buffer.m.offset;
-        void* address = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, offset);
+        void *address = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, offset);
         if (address == MAP_FAILED) {
             std::perror("mmap");
             return false;
@@ -194,7 +195,7 @@ bool Camera::open(const char* device)
  * @param[out] timing 可选的等待及转色耗时。传 nullptr 时跳过记录。
  * @return 成功得到有效帧时返回 true，等待超时或取帧失败时返回 false。
  */
-bool Camera::read(image_buffer_t& image, CameraFrameTiming* timing)
+bool Camera::read(image_buffer_t &image, CameraFrameTiming *timing)
 {
     using Clock = std::chrono::steady_clock;
 
@@ -231,12 +232,12 @@ bool Camera::read(image_buffer_t& image, CameraFrameTiming* timing)
         return false;
     }
 
-    const auto& mapped = buffers_[buffer.index];
+    const auto &mapped = buffers_[buffer.index];
     const std::size_t offset = multiplanar_ ? plane.data_offset : 0;
     const std::size_t used = multiplanar_ ? plane.bytesused : buffer.bytesused;
     const std::size_t required = stride_ * (height_ + height_ / 2 - 1) + width_;
-    const bool valid = !(buffer.flags & V4L2_BUF_FLAG_ERROR) &&
-                       used <= mapped.size && offset <= used && used - offset >= required;
+    const bool valid = !(buffer.flags & V4L2_BUF_FLAG_ERROR) && used <= mapped.size &&
+                       offset <= used && used - offset >= required;
     if (valid) {
         const auto conversion_started = Clock::now();
         convert_rgb(mapped, offset);
@@ -252,8 +253,14 @@ bool Camera::read(image_buffer_t& image, CameraFrameTiming* timing)
         std::fprintf(stderr, "Camera returned an incomplete NV12 frame\n");
         return false;
     }
-    image = {width_, height_, width_, height_, IMAGE_FORMAT_RGB888, rgb_.data(),
-             static_cast<int>(rgb_.size()), -1};
+    image = {width_,
+             height_,
+             width_,
+             height_,
+             IMAGE_FORMAT_RGB888,
+             rgb_.data(),
+             static_cast<int>(rgb_.size()),
+             -1};
     return true;
 }
 
@@ -265,7 +272,7 @@ bool Camera::read(image_buffer_t& image, CameraFrameTiming* timing)
  */
 void Camera::init_rga_conversion()
 {
-    const char* mode = std::getenv("YOLOV8_COLOR_CONVERT");
+    const char *mode = std::getenv("YOLOV8_COLOR_CONVERT");
     if (mode && std::strcmp(mode, "cpu") == 0) {
         std::printf("[camera] NV12 -> RGB: CPU (YOLOV8_COLOR_CONVERT=cpu)\n");
         return;
@@ -285,7 +292,7 @@ void Camera::init_rga_conversion()
         return;
     }
     for (std::size_t index = 0; index < buffers_.size(); ++index) {
-        auto& buffer = buffers_[index];
+        auto &buffer = buffers_[index];
         if (buffer.size > std::numeric_limits<int>::max()) {
             std::fprintf(stderr, "[camera] NV12 -> RGB: CPU (capture buffer too large for RGA)\n");
             release_rga_conversion();
@@ -304,7 +311,8 @@ void Camera::init_rga_conversion()
         buffer.dma_fd = exported.fd;
         buffer.rga_handle = importbuffer_fd(buffer.dma_fd, static_cast<int>(buffer.size));
         if (!buffer.rga_handle) {
-            std::fprintf(stderr, "[camera] NV12 -> RGB: CPU (cannot import capture DMA-BUF into RGA)\n");
+            std::fprintf(stderr,
+                         "[camera] NV12 -> RGB: CPU (cannot import capture DMA-BUF into RGA)\n");
             release_rga_conversion();
             return;
         }
@@ -322,7 +330,7 @@ void Camera::release_rga_conversion()
         releasebuffer_handle(rga_rgb_handle_);
         rga_rgb_handle_ = 0;
     }
-    for (auto& buffer : buffers_) {
+    for (auto &buffer : buffers_) {
         if (buffer.rga_handle) {
             releasebuffer_handle(buffer.rga_handle);
             buffer.rga_handle = 0;
@@ -340,11 +348,13 @@ void Camera::release_rga_conversion()
  * @param[in] buffer 已从 V4L2 取出且数据起点与 DMA-BUF 起点一致的帧。
  * @return 转色完成返回 true，RGA 报错时返回 false。
  */
-bool Camera::convert_rgb_rga(const Buffer& buffer)
+bool Camera::convert_rgb_rga(const Buffer &buffer)
 {
-    const rga_buffer_t source = wrapbuffer_handle(
-        buffer.rga_handle, width_, height_, RK_FORMAT_YCbCr_420_SP, static_cast<int>(stride_), height_);
-    const rga_buffer_t destination = wrapbuffer_handle(rga_rgb_handle_, width_, height_, RK_FORMAT_RGB_888);
+    const rga_buffer_t source =
+        wrapbuffer_handle(buffer.rga_handle, width_, height_, RK_FORMAT_YCbCr_420_SP,
+                          static_cast<int>(stride_), height_);
+    const rga_buffer_t destination =
+        wrapbuffer_handle(rga_rgb_handle_, width_, height_, RK_FORMAT_RGB_888);
 
     int mode = IM_YUV_TO_RGB_BT601_LIMIT;
     if (bt709_) {
@@ -352,9 +362,11 @@ bool Camera::convert_rgb_rga(const Buffer& buffer)
     } else if (full_range_) {
         mode = IM_YUV_TO_RGB_BT601_FULL;
     }
-    const IM_STATUS result = imcvtcolor(source, destination, source.format, destination.format, mode, 1);
+    const IM_STATUS result =
+        imcvtcolor(source, destination, source.format, destination.format, mode, 1);
     if (result != IM_STATUS_SUCCESS) {
-        std::fprintf(stderr, "[camera] RGA conversion failed, falling back to CPU: %s\n", imStrError(result));
+        std::fprintf(stderr, "[camera] RGA conversion failed, falling back to CPU: %s\n",
+                     imStrError(result));
         return false;
     }
     return true;
@@ -366,7 +378,7 @@ bool Camera::convert_rgb_rga(const Buffer& buffer)
  * @param[in] buffer 已从 V4L2 取出的 NV12 缓冲区。
  * @param[in] offset 帧数据相对于缓冲区起点的字节偏移。
  */
-void Camera::convert_rgb(const Buffer& buffer, std::size_t offset)
+void Camera::convert_rgb(const Buffer &buffer, std::size_t offset)
 {
     if (rga_rgb_handle_) {
         if (offset == 0 && convert_rgb_rga(buffer)) {
@@ -381,7 +393,7 @@ void Camera::convert_rgb(const Buffer& buffer, std::size_t offset)
         }
         release_rga_conversion();
     }
-    convert_rgb_cpu(static_cast<const unsigned char*>(buffer.address) + offset);
+    convert_rgb_cpu(static_cast<const unsigned char *>(buffer.address) + offset);
 }
 
 /**
@@ -390,7 +402,7 @@ void Camera::convert_rgb(const Buffer& buffer, std::size_t offset)
  * 每组 U、V 色度值由一个 2×2 像素块共享，输出写入 Camera 的 RGB 缓冲区。
  * @param[in] nv12 当前帧的 NV12 数据起点。
  */
-void Camera::convert_rgb_cpu(const unsigned char* nv12)
+void Camera::convert_rgb_cpu(const unsigned char *nv12)
 {
     const int y_scale = full_range_ ? 256 : 298;
     const int y_offset = full_range_ ? 0 : 16;
@@ -398,12 +410,12 @@ void Camera::convert_rgb_cpu(const unsigned char* nv12)
     const int green_u = bt709_ ? (full_range_ ? 48 : 55) : (full_range_ ? 88 : 100);
     const int green_v = bt709_ ? (full_range_ ? 120 : 136) : (full_range_ ? 183 : 208);
     const int blue_u = bt709_ ? (full_range_ ? 475 : 541) : (full_range_ ? 454 : 516);
-    const auto* chroma = nv12 + stride_ * height_;
-    auto* rgb = rgb_.data();
+    const auto *chroma = nv12 + stride_ * height_;
+    auto *rgb = rgb_.data();
 
     for (int y = 0; y < height_; ++y) {
-        const auto* y_row = nv12 + stride_ * y;
-        const auto* uv_row = chroma + stride_ * (y / 2);
+        const auto *y_row = nv12 + stride_ * y;
+        const auto *uv_row = chroma + stride_ * (y / 2);
         for (int x = 0; x < width_; x += 2) {
             const int u = uv_row[x] - 128;
             const int v = uv_row[x + 1] - 128;

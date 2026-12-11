@@ -26,13 +26,17 @@ fi
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 platform="${target}_linux_${arch}"
 rtsp=${ENABLE_RTSP:-OFF}
+recording=${ENABLE_RECORDING:-OFF}
 build_dir="$root/build/${platform}/${app}-${rtsp}"
+if [[ $recording == ON ]]; then
+    build_dir+="-recording"
+fi
 install_dir="$root/install/${platform}/${app}"
-args=(-DCMAKE_BUILD_TYPE=Release "-DENABLE_RTSP=$rtsp")
+args=(-DCMAKE_BUILD_TYPE=Release "-DENABLE_RTSP=$rtsp" "-DENABLE_RECORDING=$recording")
 if [[ $(uname -m) != "$arch" || -n ${RK3576_SYSROOT:-} ]]; then
     args+=("-DCMAKE_TOOLCHAIN_FILE=$root/cmake/rk3576-linux-aarch64.cmake")
-    if [[ $rtsp == ON && -z ${RK3576_SYSROOT:-} ]]; then
-        echo 'Cross-compiling RTSP requires RK3576_SYSROOT with the target GStreamer development libraries.' >&2
+    if [[ ( $rtsp == ON || $recording == ON ) && -z ${RK3576_SYSROOT:-} ]]; then
+        echo 'Cross-compiling RTSP or recording requires RK3576_SYSROOT with the target GStreamer development libraries.' >&2
         exit 2
     fi
     args+=("-DRK3576_SYSROOT=${RK3576_SYSROOT:-}")

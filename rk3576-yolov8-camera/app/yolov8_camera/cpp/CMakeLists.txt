@@ -41,6 +41,17 @@ if (ENABLE_RTSP)
     target_link_libraries(yolov8_camera PRIVATE PkgConfig::GSTREAMER)
 endif()
 
+option(ENABLE_RECORDING "Build the GStreamer MP4 event recording mode" OFF)
+if (ENABLE_RECORDING)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GSTREAMER_RECORDING REQUIRED IMPORTED_TARGET
+        gstreamer-app-1.0>=1.20 gstreamer-video-1.0
+    )
+    target_sources(yolov8_camera PRIVATE event_recorder.cpp)
+    target_compile_definitions(yolov8_camera PRIVATE ENABLE_RECORDING)
+    target_link_libraries(yolov8_camera PRIVATE PkgConfig::GSTREAMER_RECORDING)
+endif()
+
 set_target_properties(yolov8_camera PROPERTIES INSTALL_RPATH "$ORIGIN/lib")
 install(TARGETS yolov8_camera RUNTIME DESTINATION .)
 install(FILES

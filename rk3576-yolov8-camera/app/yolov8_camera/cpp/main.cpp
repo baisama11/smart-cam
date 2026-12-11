@@ -47,15 +47,17 @@ int main(int argc, char **argv)
 {
     const bool mjpeg = argc == 4 && std::strcmp(argv[3], "--mjpeg") == 0;
     const bool rtsp = argc == 4 && std::strcmp(argv[3], "--rtsp") == 0;
-    if (argc != 3 && !mjpeg && !rtsp) {
+    const bool events = (argc == 4 || argc == 5) && std::strcmp(argv[3], "--events") == 0;
+    if (argc != 3 && !mjpeg && !rtsp && !events) {
         std::fprintf(stderr,
-                     "Usage: %s <model.rknn> </dev/videoN or image path> [--mjpeg|--rtsp]\n",
+                     "Usage: %s <model.rknn> </dev/videoN or image path> "
+                     "[--mjpeg | --rtsp | --events [recordings_directory]]\n",
                      argv[0]);
         return EXIT_FAILURE;
     }
 
     const bool camera_input = std::strncmp(argv[2], "/dev/video", 10) == 0;
-    if ((mjpeg || rtsp) && !camera_input) {
+    if ((mjpeg || rtsp || events) && !camera_input) {
         std::fprintf(stderr, "Streaming requires a /dev/videoN camera device\n");
         return EXIT_FAILURE;
     }
@@ -67,12 +69,20 @@ int main(int argc, char **argv)
     }
 #endif
 
+#ifndef ENABLE_RECORDING
+    if (events) {
+        std::fprintf(stderr, "Rebuild with ENABLE_RECORDING=ON to use --events.\n");
+        return EXIT_FAILURE;
+    }
+#endif
+
     const auto detector = std::make_shared<Detector>();
     if (!detector->open(argv[1])) {
         return EXIT_FAILURE;
     }
-    if (mjpeg) {
-        return run_mjpeg_server(argv[2], *detector) ? EXIT_SUCCESS : EXIT_FAILURE;
+    if (mjpeg || events) {
+        const char *directory = events ? (argc == 5 ? argv[4] : "recordings") : nullptr;
+        return run_mjpeg_server(argv[2], *detector, directory) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 #ifdef ENABLE_RTSP
     if (rtsp) {

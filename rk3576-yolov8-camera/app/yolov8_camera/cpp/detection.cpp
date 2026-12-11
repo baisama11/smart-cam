@@ -25,11 +25,22 @@ bool Detector::open(const char *model_path)
     return true;
 }
 
-// 调用 Model Zoo 做推理和后处理，再用还原后的坐标原地画框。
-// report_objects 控制是否在终端打印检测结果。
-bool Detector::detect_and_draw(image_buffer_t &image, bool report_objects)
+/**
+ * @brief 调用 Model Zoo 完成检测，再用原图坐标绘制检测框和文字。
+ *
+ * @param[in,out] image 要检测和绘制的 RGB 图像。
+ * @param[in] report_objects 是否在终端打印检测结果。
+ * @param[out] timing 可选的检测和绘制耗时。检测时间包含预处理、推理和后处理。
+ * @param[out] person_detected 可选的输出，当前帧存在 COCO person 类时置为 true。
+ * @return 检测和绘制完成返回 true，检测失败返回 false。
+ */
+bool Detector::detect_and_draw(image_buffer_t &image, bool report_objects,
+                               DetectionFrameTiming *timing, bool *person_detected)
 {
+    using Clock = std::chrono::steady_clock;
+
     object_detect_result_list detections{};
+    const auto detection_started = timing ? Clock::now() : Clock::time_point{};
     {
         // RTSP media may be created concurrently. A context runs one inference at a time.
         std::lock_guard<std::mutex> lock(inference_mutex_);
@@ -39,8 +50,16 @@ bool Detector::detect_and_draw(image_buffer_t &image, bool report_objects)
         }
     }
 
+    constexpr int kCocoPerson = 0;
+    if (person_detected) {
+        *person_detected = false;
+    }
+    const auto drawing_started = timing ? Clock::now() : Clock::time_point{};
     for (int i = 0; i < detections.count; ++i) {
         const auto &detection = detections.results[i];
+        if (person_detected && detection.cls_id == kCocoPerson) {
+            *person_detected = true;
+        }
         const auto &box = detection.box;
         const char *name = coco_cls_to_name(detection.cls_id);
         if (report_objects) {
@@ -52,6 +71,10 @@ bool Detector::detect_and_draw(image_buffer_t &image, bool report_objects)
         char label[100];
         std::snprintf(label, sizeof(label), "%s %.1f%%", name, detection.prop * 100);
         draw_text(&image, label, box.left, box.top > 16 ? box.top - 16 : 0, COLOR_RED, 12);
+    }
+    if (timing) {
+        timing->detection = drawing_started - detection_started;
+        timing->drawing = Clock::now() - drawing_started;
     }
     if (report_objects) {
         std::printf("%d detections\n", detections.count);

@@ -42,3 +42,19 @@ YOLOV8_COLOR_CONVERT=cpu ./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg
 ```
 
 在 VLC 中打开 `rtsp://板子IP:8554/camera`。
+
+## 人物事件录像与网页回放
+
+录像版需要 GStreamer 1.20 或更新版本，以及板端的 `x264enc`、`videoconvert`、`h264parse`、`mp4mux` 插件。在鲁班猫的工程根目录编译，或在 WSL 构建时设置 `RK3576_SYSROOT`，指向含 ARM64 GStreamer App 和 Video 开发库的目标 sysroot。
+
+```sh
+ENABLE_RECORDING=ON bash build-linux.sh -t rk3576 -a aarch64 -d yolov8_camera
+cd install/rk3576_linux_aarch64/yolov8_camera
+./yolov8_camera model/yolov8.rknn /dev/video11 --events
+```
+
+`--events` 启动后持续采集和识别，关闭浏览器也能录像。连续三帧检测到人后开始录制，最后一次检测到人三秒后结束，持续事件按最长约 60 秒生成新片段。录像保存到当前目录的 `recordings/`，也可以在 `--events` 后传入已存在或可创建的目录。录像文件名使用 UTC 时间，包含 `person` 或 `manual`。
+
+打开 `http://板子IP:8080/`，可看实时预览、按「录制 10 秒」手动录制、查看已保存的录像并回放。程序每次只录一段，退出时用 `Ctrl+C` 让当前文件完成封装。历史录像由用户管理。
+
+可以先关掉浏览器，在摄像头前走过并离开三秒，再打开网页检查 `person` 录像。另用手动按钮录一段，并用 `ffprobe` 确认视频编码和时长。

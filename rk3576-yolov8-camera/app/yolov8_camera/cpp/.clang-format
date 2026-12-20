@@ -12,12 +12,17 @@ BraceWrapping:
 IndentCaseLabels: false
 AllowShortBlocksOnASingleLine: Never
 AllowShortFunctionsOnASingleLine: None
+# 有名字的 Lambda 展开函数体，作为参数传入的短回调仍可写成一行。
+AllowShortLambdasOnASingleLine: Inline
 AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false
 
+# 指针和引用靠近变量名，例如 int *ptr 和 const Buffer &buffer。
 DerivePointerAlignment: false
 PointerAlignment: Right
 ReferenceAlignment: Right
+
+# 保持头文件顺序、手工分行的中文注释和字符串字面量。
 SortIncludes: Never
 ReflowComments: false
 BreakStringLiterals: false

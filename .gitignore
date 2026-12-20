@@ -9,3 +9,5 @@ __pycache__/
 !rk3576-yolov8-camera/app/yolov8_camera/model/bus.jpg
 # 日志文件
 *.log
+.tmp/*
+.vscode/*

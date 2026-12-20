@@ -1,3 +1,11 @@
+/**
+ * @file
+ * @brief 网页服务与相机采集共用一个 Preview，向浏览器发送带检测框的 MJPEG。
+ *
+ * - 主线程 run_mjpeg_server 处理 HTTP 请求，收到预览请求时启动发送线程。
+ * - 采集线程 capture_frames 取帧、检测、处理录像，按需调用 publish_preview。
+ * - 发送线程 serve_stream 等待新的 JPEG，在锁外发送，慢连接可以跳过中间帧。
+ */
 #include "mjpeg_server.h"
 
 #include "camera.h"
@@ -36,12 +44,15 @@ using Clock = std::chrono::steady_clock;
 
 constexpr unsigned short kPort = 8080;
 constexpr unsigned int kFramesPerReport = 100;
+
+// GET / 只返回页面。浏览器解析 <img> 时另发 GET /stream.mjpg，请求连续图像。
 constexpr char kPage[] =
     "<!doctype html><html lang=en><meta charset=utf-8>"
     "<meta name=viewport content='width=device-width,initial-scale=1'>"
     "<link rel=icon href='data:,'><title>YOLOv8 Camera</title>"
     "<body><img src='/stream.mjpg' alt='Camera preview' style='max-width:100%;height:auto'></body></html>";
 #ifdef ENABLE_RECORDING
+// 事件页面额外用 POST /record 请求手动录像，用 GET /recordings 刷新已保存的列表。
 constexpr char kEventsPage[] = R"html(
 <!doctype html>
 <html lang="zh-CN">
@@ -154,9 +165,11 @@ setInterval(refresh, 3000);
 )html";
 #endif
 
+// 信号处理函数只设置无锁的退出标志，唤醒和回收线程交给主循环。
 static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "signal handler needs a lock-free atomic bool");
 std::atomic<bool> stopping{false};
 
+// 每个对象独占一个文件描述符。循环中的 continue 和错误返回也会触发关闭。
 struct Descriptor {
     explicit Descriptor(int value) : fd(value)
     {
@@ -180,6 +193,7 @@ struct Request {
     std::string range;
 };
 
+// 一帧 JPEG 与产生它的分段耗时一起交给发送线程，跳帧时统计仍与画面对应。
 struct PreviewFrame {
     std::unique_ptr<unsigned char, decltype(&tjFree)> jpeg{nullptr, tjFree};
     unsigned long jpeg_size = 0;
@@ -188,6 +202,8 @@ struct PreviewFrame {
     Clock::duration encoding{};
 };
 
+// active 表示有预览连接。mutex 保护 latest 的读写，available 用来等待新帧。
+// latest 只保留最近发布的 JPEG，避免网络变慢时积压旧画面。
 struct Preview {
     std::atomic<bool> active{false};
     std::mutex mutex;
@@ -228,6 +244,7 @@ bool send_bytes(int fd, const void *data, std::size_t size)
     return size == 0;
 }
 
+// 对于网页、状态和列表这类长度已知的响应，按 Content-Length 一次构造响应头。
 void send_response(int fd, const char *status, const char *type = "text/plain",
                    const std::string &body = {})
 {
@@ -288,7 +305,14 @@ Request read_request(int fd)
     return request;
 }
 
-/** @brief 只为已连接的浏览器编码 JPEG，并把最新帧交给发送线程。 */
+/**
+ * @brief 将已经画框的 RGB 帧压缩成 JPEG，并替换共享的最新帧。
+ * @param[in,out] preview 采集和发送线程共享的预览状态。
+ * @param[in] encoder 采集线程复用的 TurboJPEG 压缩器。
+ * @param[in] image 从相机借用的 RGB 图像，本次调用内完成压缩。
+ * @param[in] camera_timing 当前帧的等待和转色耗时。
+ * @param[in] detection_timing 当前帧的检测和画框耗时。
+ */
 void publish_preview(Preview &preview, void *encoder, const image_buffer_t &image,
                      const CameraFrameTiming &camera_timing,
                      const DetectionFrameTiming &detection_timing)
@@ -310,6 +334,7 @@ void publish_preview(Preview &preview, void *encoder, const image_buffer_t &imag
     frame->detector = detection_timing;
     frame->jpeg = std::move(pixels);
     frame->jpeg_size = size;
+    // 压缩完成后只在锁内替换指针。发送中的旧帧由发送线程继续持有。
     {
         std::lock_guard<std::mutex> lock(preview.mutex);
         preview.latest = std::move(frame);
@@ -323,11 +348,16 @@ void publish_preview(Preview &preview, void *encoder, const image_buffer_t &imag
  * @param[in,out] detector RKNN 检测器。
  * @param[in,out] preview 浏览器预览状态。
  * @param[in,out] recorder 可选录像器，启用后无需等待浏览器连接。
+ * @param[in] encoder 浏览器预览使用的 JPEG 压缩器。
  */
 void capture_frames(const char *device, Detector &detector, Preview &preview,
                     EventRecorder *recorder, void *encoder)
 {
-    const auto needs_capture = [&] { return !stopping.load() && (recorder || preview.active); };
+    // [&] 让这个局部函数按引用访问 recorder 和 preview，每次调用都重新判断。
+    // 事件模式无人观看时仍须检测人物，普通预览模式只在有连接时采集。
+    const auto needs_capture = [&] {
+        return !stopping.load() && (recorder || preview.active);
+    };
 
     unsigned int restarts = 0;
     unsigned int healthy_frames = 0;
@@ -339,6 +369,7 @@ void capture_frames(const char *device, Detector &detector, Preview &preview,
             continue;
         }
 
+        // 一次开流对应一个 Camera。离开此作用域会停流并归还资源，再决定是否重开。
         {
             Camera camera;
             if (camera.open(device)) {
@@ -346,19 +377,23 @@ void capture_frames(const char *device, Detector &detector, Preview &preview,
                 CameraFrameTiming frame_timing{};
                 DetectionFrameTiming detection_timing{};
                 while (needs_capture() && camera.read(image, &frame_timing)) {
+                    // 检测返回值表示调用是否成功，person 单独报告本帧是否有人。
                     bool person = false;
                     if (!detector.detect_and_draw(image, false, &detection_timing,
                                                   recorder ? &person : nullptr)) {
                         break;
                     }
 #ifdef ENABLE_RECORDING
+                    // 录像器接收画框后的 RGB 图像，按事件或手动请求决定是否写入。
                     if (recorder) {
                         recorder->process_frame(image, person);
                     }
 #endif
+                    // JPEG 仅用于浏览器预览。无人观看时跳过压缩，录像仍可继续。
                     if (preview.active) {
                         publish_preview(preview, encoder, image, frame_timing, detection_timing);
                     }
+                    // 连续处理一段正常帧后清零重试计数，避免零星故障累计触发长暂停。
                     if (++healthy_frames == kFramesPerReport) {
                         restarts = 0;
                         healthy_frames = 0;
@@ -372,6 +407,7 @@ void capture_frames(const char *device, Detector &detector, Preview &preview,
             recorder->finish();
         }
 #endif
+        // 预览客户端主动断开且未启用录像时，回到空闲等待，不计为采集故障。
         if (needs_capture()) {
             healthy_frames = 0;
             ++restarts;
@@ -392,7 +428,7 @@ double average_ms(Clock::duration elapsed, unsigned int frames)
     return std::chrono::duration<double, std::milli>(elapsed).count() / frames;
 }
 
-// 只累计成功发送的画面，维持原有的每 100 帧性能日志。
+// [perf] 只统计成功发送的预览帧。跳帧或无人预览时，不能据此推断传感器帧率。
 void report_frame(const PreviewFrame &frame, Clock::time_point sent_at, Clock::duration sending,
                   StreamTiming &total, Clock::time_point &window_started)
 {
@@ -418,6 +454,11 @@ void report_frame(const PreviewFrame &frame, Clock::time_point sent_at, Clock::d
     }
 }
 
+/**
+ * @brief 在同一个 HTTP 响应中逐帧发送 JPEG，连接断开、等待超时或服务停止时退出。
+ * @param[in] client 发送线程持有的客户端套接字。
+ * @param[in,out] preview 共享预览状态，采集线程通过 available 通知新帧。
+ */
 void serve_stream(int client, Preview &preview)
 {
     constexpr char kHeader[] = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
@@ -429,6 +470,7 @@ void serve_stream(int client, Preview &preview)
     while (!stopping.load()) {
         {
             std::unique_lock<std::mutex> lock(preview.mutex);
+            // 没有新帧时释放锁并等待。醒来后重新持锁检查，避免重复发送同一帧。
             if (!preview.available.wait_for(lock, std::chrono::seconds(12), [&] {
                     return stopping.load() || (preview.latest && frame != preview.latest);
                 })) {
@@ -437,8 +479,10 @@ void serve_stream(int client, Preview &preview)
             if (stopping.load()) {
                 return;
             }
+            // 只复制 shared_ptr。即使 latest 被替换，下面发送用的 JPEG 也仍然有效。
             frame = preview.latest;
         }
+        // 网络发送可能阻塞，必须在释放预览锁后进行。
         if (!sent_header) {
             if (!send_bytes(client, kHeader, sizeof(kHeader) - 1)) {
                 return;
@@ -507,6 +551,7 @@ bool parse_range(const std::string &range, std::uint64_t size, std::uint64_t &fi
     return true;
 }
 
+// 回放时浏览器可能只请求某个字节区间。HEAD 只返回与 GET 一致的响应头。
 void serve_recording(int client, const EventRecorder &recorder, const Request &request)
 {
     constexpr char kPrefix[] = "/recordings/";
@@ -557,6 +602,7 @@ void serve_recording(int client, const EventRecorder &recorder, const Request &r
     }
 }
 
+// 只列出录像器已经完成封装并发布的文件，供网页刷新列表。
 void serve_recordings(int client, const EventRecorder &recorder)
 {
     std::string body = "[";
@@ -573,13 +619,7 @@ void serve_recordings(int client, const EventRecorder &recorder)
 
 } // namespace
 
-/**
- * @brief 在 8080 端口提供预览，可选开启独立采集、人物录像和网页回放。
- * @param[in] device V4L2 设备路径。
- * @param[in,out] detector 已初始化的检测器。
- * @param[in] recordings_directory 录像目录，传 nullptr 时按需开启预览采集。
- * @return 服务正常结束时返回 true。
- */
+// 服务入口。先准备可选录像器、监听套接字和压缩器，再启动采集和 HTTP 请求循环。
 bool run_mjpeg_server(const char *device, Detector &detector, const char *recordings_directory)
 {
     EventRecorder *recorder = nullptr;
@@ -627,6 +667,7 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
     sigaction(SIGINT, &action, nullptr);
     sigaction(SIGTERM, &action, nullptr);
 
+    // std::ref 让采集线程使用同一个检测器和预览状态。退出前必须先等待线程结束。
     Preview preview;
     std::thread capture(capture_frames, device, std::ref(detector), std::ref(preview), recorder,
                         encoder.get());
@@ -635,6 +676,7 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
     std::fflush(stdout);
     bool success = true;
 
+    // 主线程定期从 poll 返回检查退出标志，未收到新连接时也能结束服务。
     while (!stopping.load()) {
         pollfd readable{listener.fd, POLLIN, 0};
         const auto ready = poll(&readable, 1, 200);
@@ -663,6 +705,7 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
         }
         const auto request = read_request(client.fd);
         if (request.method == "GET" && request.path == "/stream.mjpg") {
+            // 仅允许一个活跃预览。旧线程结束后先 join，再复用 viewer。
             if (preview.active) {
                 send_response(client.fd, "503 Service Unavailable");
                 continue;
@@ -670,6 +713,7 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
             if (viewer.joinable()) {
                 viewer.join();
             }
+            // 本轮结束会析构 client。为发送线程复制一个描述符，保持同一连接可用。
             const int viewer_fd = fcntl(client.fd, F_DUPFD_CLOEXEC, 0);
             if (viewer_fd < 0) {
                 send_response(client.fd, "503 Service Unavailable");
@@ -677,6 +721,7 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
             }
             {
                 std::lock_guard<std::mutex> lock(preview.mutex);
+                // 新连接从下一张图开始，避免先显示上次预览遗留的画面。
                 preview.latest.reset();
             }
             preview.active.store(true);
@@ -695,6 +740,7 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
             send_response(client.fd, "200 OK", "text/html; charset=utf-8", page);
 #ifdef ENABLE_RECORDING
         } else if (recorder && request.method == "POST" && request.path == "/record") {
+            // 202 只表示请求已接收。采集线程在处理后续图像时才会开始录制。
             if (recorder->request_manual()) {
                 send_response(client.fd, "202 Accepted");
             } else {
@@ -710,6 +756,7 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
             send_response(client.fd, "404 Not Found");
         }
     }
+    // 唤醒可能正在等新帧的发送线程。所有线程退出后才销毁预览状态和压缩器。
     stopping.store(true);
     preview.available.notify_all();
     capture.join();

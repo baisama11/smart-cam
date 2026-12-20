@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief 由 GStreamer 采集并发送 RTSP 视频，在编码前通过 overlay_probe 调用检测器。
+ * 该路径不经过网页服务的 capture_frames，也不使用 Camera 的 RGB 缓冲区。
+ */
 #include "rtsp_stream.h"
 
 #include "detection.h"
@@ -16,6 +21,8 @@
 
 namespace {
 
+// queue 只保留一帧等待处理，满时丢弃旧帧以减少预览延迟。
+// overlay 是检测回调的挂载点。回调在 RGB 上画框，再转 I420、编码 H.264、打包为 RTP。
 constexpr char kPipeline[] =
     "( v4l2src name=camera ! video/x-raw,width=1280,height=720 ! "
     "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
@@ -24,11 +31,13 @@ constexpr char kPipeline[] =
     "x264enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=30 ! "
     "rtph264pay name=pay0 pt=96 config-interval=-1 )";
 
+// 媒体工厂创建管线时读取此配置，回调解绑时由销毁函数释放。
 struct StreamConfig {
     std::string device;
     std::shared_ptr<Detector> detector;
 };
 
+// 每条管线的检测回调各自持有临时像素缓冲区和失败标志。
 struct OverlayState {
     std::shared_ptr<Detector> detector;
     std::vector<unsigned char> packed_rgb;
@@ -59,7 +68,7 @@ bool draw_frame(GstVideoFrame &frame, OverlayState &state)
         return state.detector->detect_and_draw(image, false);
     }
 
-    // The Model Zoo drawing helpers expect rows without padding.
+    // 绘图函数要求行间无填充。先逐行复制有效像素，画框后再按原行距写回。
     try {
         state.packed_rgb.resize(image_bytes);
     } catch (const std::bad_alloc &) {
@@ -93,6 +102,7 @@ bool paint_buffer(GstPad *pad, GstPadProbeInfo *probe, OverlayState &state)
         return false;
     }
 
+    // 共享缓冲区可能产生可写副本。把实际使用的缓冲区交还给管线，编码器才能看到画框。
     GstBuffer *buffer = gst_buffer_make_writable(GST_PAD_PROBE_INFO_BUFFER(probe));
     GST_PAD_PROBE_INFO_DATA(probe) = buffer;
     GstVideoFrame frame{};
@@ -132,6 +142,7 @@ void configure_media(GstRTSPMediaFactory *, GstRTSPMedia *media, gpointer user_d
 
     GstElement *overlay = gst_bin_get_by_name_recurse_up(GST_BIN(pipeline), "overlay");
     GstPad *pad = gst_element_get_static_pad(overlay, "src");
+    // configure_media() 返回后，每帧仍会调用探针。移除探针时由销毁回调释放 state。
     auto *state = new OverlayState{config.detector, {}, false};
     gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, overlay_probe, state,
                       [](gpointer data) { delete static_cast<OverlayState *>(data); });
@@ -151,7 +162,6 @@ gboolean quit_loop(gpointer data)
 
 } // namespace
 
-// 启动 8554 端口的 RTSP 服务，把相机、检测和 H.264 编码管道挂载到 /camera。
 bool run_rtsp_stream(const char *device, const std::shared_ptr<Detector> &detector)
 {
     GError *error = nullptr;
@@ -162,6 +172,7 @@ bool run_rtsp_stream(const char *device, const std::shared_ptr<Detector> &detect
         return false;
     }
 
+    // 启动时先验证管线能否构建。客户端请求媒体时才创建实际使用的管线。
     GstElement *check = gst_parse_launch(kPipeline, &error);
     if (check) {
         gst_object_unref(check);
@@ -177,6 +188,7 @@ bool run_rtsp_stream(const char *device, const std::shared_ptr<Detector> &detect
     gst_rtsp_server_set_service(server, "8554");
     GstRTSPMediaFactory *factory = gst_rtsp_media_factory_new();
     gst_rtsp_media_factory_set_launch(factory, kPipeline);
+    // 共享同一路媒体，避免每个客户端都尝试单独打开摄像头。
     gst_rtsp_media_factory_set_shared(factory, TRUE);
     gst_rtsp_media_factory_set_protocols(factory, GST_RTSP_LOWER_TRANS_TCP);
     g_signal_connect_data(
@@ -202,6 +214,7 @@ bool run_rtsp_stream(const char *device, const std::shared_ptr<Detector> &detect
     std::fflush(stdout);
     g_main_loop_run(loop);
 
+    // 先停止接收新连接，再关闭现有客户端并释放遍历时取得的引用。
     g_source_remove(server_source);
     g_source_remove(sigint_source);
     g_source_remove(sigterm_source);

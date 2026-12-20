@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/**
+ * @file
+ * @brief 把模型输出转换成原图上的检测框和类别，供 Detector 绘制和判断人物事件。
+ * 在 RK3576 上从 post_process 进入，按模型量化属性选择 process_i8 或 process_fp32。
+ */
 #include "yolov8.h"
 
 #include <math.h>
@@ -58,7 +63,7 @@ static char *readLine(FILE *fp, char *buffer, int *len)
 
     *len = buff_len;
 
-    // Detect end
+    // 最后一行可能没有换行符，已经读到的字符仍需保留。
     if (ch == EOF && (i == 0 || ferror(fp))) {
         free(buffer);
         return NULL;
@@ -105,6 +110,7 @@ static float CalculateOverlap(float xmin0, float ymin0, float xmax0, float ymax0
     return u <= 0.f ? 0.f : (i / u);
 }
 
+// 按置信度从高到低比较同类框，交并比过高时将后一个框的索引标为 -1。
 static int nms(int validCount, std::vector<float> &outputLocations, std::vector<int> classIds,
                std::vector<int> &order, int filterId, float threshold)
 {
@@ -208,6 +214,7 @@ static float deqnt_affine_u8_to_f32(uint8_t qnt, int32_t zp, float scale)
     return ((float)qnt - (float)zp) * scale;
 }
 
+// 对左、上、右、下四组分布分别做 softmax，求出网格中心到各边的期望距离。
 static void compute_dfl(float *tensor, int dfl_len, float *box)
 {
     for (int b = 0; b < 4; b++) {
@@ -242,7 +249,7 @@ static int process_u8(uint8_t *box_tensor, int32_t box_zp, float box_scale, uint
             int offset = i * grid_w + j;
             int max_class_id = -1;
 
-            // Use score sum to quickly filter
+            // 先用分数总和排除不可能达到阈值的网格点。
             if (score_sum_tensor != nullptr) {
                 if (score_sum_tensor[offset] < score_sum_thres_u8) {
                     continue;
@@ -258,7 +265,7 @@ static int process_u8(uint8_t *box_tensor, int32_t box_zp, float box_scale, uint
                 offset += grid_len;
             }
 
-            // compute box
+            // 将距离转换为模型输入坐标系中的候选框。
             if (max_score > score_thres_u8) {
                 offset = i * grid_w + j;
                 float box[4];
@@ -306,7 +313,7 @@ static int process_i8(int8_t *box_tensor, int32_t box_zp, float box_scale, int8_
             int offset = i * grid_w + j;
             int max_class_id = -1;
 
-            // 通过 score sum 起到快速过滤的作用
+            // 先用分数总和排除不可能达到阈值的网格点。
             if (score_sum_tensor != nullptr) {
                 if (score_sum_tensor[offset] < score_sum_thres_i8) {
                     continue;
@@ -322,7 +329,7 @@ static int process_i8(int8_t *box_tensor, int32_t box_zp, float box_scale, int8_
                 offset += grid_len;
             }
 
-            // compute box
+            // 将距离转换为模型输入坐标系中的候选框。
             if (max_score > score_thres_i8) {
                 offset = i * grid_w + j;
                 float box[4];
@@ -365,7 +372,7 @@ static int process_fp32(float *box_tensor, float *score_tensor, float *score_sum
             int offset = i * grid_w + j;
             int max_class_id = -1;
 
-            // 通过 score sum 起到快速过滤的作用
+            // 先用分数总和排除不可能达到阈值的网格点。
             if (score_sum_tensor != nullptr) {
                 if (score_sum_tensor[offset] < threshold) {
                     continue;
@@ -381,7 +388,7 @@ static int process_fp32(float *box_tensor, float *score_tensor, float *score_sum
                 offset += grid_len;
             }
 
-            // compute box
+            // 将距离转换为模型输入坐标系中的候选框。
             if (max_score > threshold) {
                 offset = i * grid_w + j;
                 float box[4];
@@ -431,7 +438,7 @@ static int process_i8_rv1106(int8_t *box_tensor, int32_t box_zp, float box_scale
             int offset = i * grid_w + j;
             int max_class_id = -1;
 
-            // 通过 score sum 起到快速过滤的作用
+            // 先用分数总和排除不可能达到阈值的网格点。
             if (score_sum_tensor != nullptr) {
                 //score_sum_tensor [1, 1, 80, 80]
                 if (score_sum_tensor[offset] < score_sum_thres_i8) {
@@ -449,7 +456,7 @@ static int process_i8_rv1106(int8_t *box_tensor, int32_t box_zp, float box_scale
                 }
             }
 
-            // compute box
+            // 将距离转换为模型输入坐标系中的候选框。
             if (max_score > score_thres_i8) {
                 offset = (i * grid_w + j) * 4 * dfl_len;
                 float box[4];
@@ -503,7 +510,7 @@ int post_process(rknn_app_context_t *app_ctx, void *outputs, letterbox_t *letter
 
     memset(od_results, 0, sizeof(object_detect_result_list));
 
-    // default 3 branch
+    // 每个尺度提供边框和类别分数，部分模型还提供第三个输出用于快速筛选。
 #ifdef RKNPU1
     int dfl_len = app_ctx->output_attrs[0].dims[2] / 4;
 #else
@@ -585,7 +592,7 @@ int post_process(rknn_app_context_t *app_ctx, void *outputs, letterbox_t *letter
 #endif
     }
 
-    // no object detect
+    // 没有候选框也算处理成功，调用方通过 count 判断有无目标。
     if (validCount <= 0) {
         return 0;
     }
@@ -593,6 +600,7 @@ int post_process(rknn_app_context_t *app_ctx, void *outputs, letterbox_t *letter
     for (int i = 0; i < validCount; ++i) {
         indexArray.push_back(i);
     }
+    // 分数按降序重排，框和类别仍在原位置，后续用 indexArray 找回对应关系。
     quick_sort_indice_inverse(objProbs, 0, validCount - 1, indexArray);
 
     std::set<int> class_set(std::begin(classId), std::end(classId));
@@ -604,7 +612,7 @@ int post_process(rknn_app_context_t *app_ctx, void *outputs, letterbox_t *letter
     int last_count = 0;
     od_results->count = 0;
 
-    /* box valid detect target */
+    // 跳过被抑制的框，先减去补边，再除以缩放比例，映射回相机原图。
     for (int i = 0; i < validCount; ++i) {
         if (indexArray[i] == -1 || last_count >= OBJ_NUMB_MAX_SIZE) {
             continue;

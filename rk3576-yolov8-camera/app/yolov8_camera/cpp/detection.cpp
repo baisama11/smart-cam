@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief 在相机应用与 RKNN 模型之间传递图像和检测结果。
+ * 检测框已还原到原图坐标，直接画到当前 RGB 帧上，供预览与录像共用。
+ */
 #include "detection.h"
 
 #include "image_drawing.h"
@@ -11,7 +16,6 @@ Detector::~Detector()
     deinit_post_process();
 }
 
-// 从当前工作目录加载类别表，并初始化指定的 RKNN 模型。
 bool Detector::open(const char *model_path)
 {
     if (init_post_process() != 0) {
@@ -25,15 +29,6 @@ bool Detector::open(const char *model_path)
     return true;
 }
 
-/**
- * @brief 调用 Model Zoo 完成检测，再用原图坐标绘制检测框和文字。
- *
- * @param[in,out] image 要检测和绘制的 RGB 图像。
- * @param[in] report_objects 是否在终端打印检测结果。
- * @param[out] timing 可选的检测和绘制耗时。检测时间包含预处理、推理和后处理。
- * @param[out] person_detected 可选的输出，当前帧存在 COCO person 类时置为 true。
- * @return 检测和绘制完成返回 true，检测失败返回 false。
- */
 bool Detector::detect_and_draw(image_buffer_t &image, bool report_objects,
                                DetectionFrameTiming *timing, bool *person_detected)
 {
@@ -42,7 +37,8 @@ bool Detector::detect_and_draw(image_buffer_t &image, bool report_objects,
     object_detect_result_list detections{};
     const auto detection_started = timing ? Clock::now() : Clock::time_point{};
     {
-        // RTSP media may be created concurrently. A context runs one inference at a time.
+        // 多个 RTSP 回调可能共用同一个 RKNN 上下文。仅在调用推理接口期间持锁，
+        // 后续绘制只用本次的检测结果和当前帧，让其他线程可以开始推理。
         std::lock_guard<std::mutex> lock(inference_mutex_);
         if (inference_yolov8_model(&context_, &image, &detections) != 0) {
             std::fprintf(stderr, "YOLOv8 inference failed\n");
@@ -50,6 +46,7 @@ bool Detector::detect_and_draw(image_buffer_t &image, bool report_objects,
         }
     }
 
+    // 类别编号取决于模型。当前 COCO 模型中 0 对应 person。
     constexpr int kCocoPerson = 0;
     if (person_detected) {
         *person_detected = false;

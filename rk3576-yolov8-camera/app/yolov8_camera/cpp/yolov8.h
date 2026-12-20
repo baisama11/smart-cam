@@ -26,6 +26,7 @@ typedef struct {
 } rknn_dma_buf;
 #endif
 
+// 一次加载，多帧复用。上下文和张量属性由 Detector 通过 release_yolov8_model 释放。
 typedef struct {
     rknn_context rknn_ctx;
     rknn_input_output_num io_num;
@@ -50,10 +51,24 @@ typedef struct {
 
 #include "postprocess.h"
 
+/**
+ * @brief 加载 RKNN 模型并记录输入尺寸、输出布局和量化信息。
+ * @param[in] model_path 模型文件路径。
+ * @param[out] app_ctx 调用方提供的空上下文，成功后供连续推理使用。
+ * @return 成功返回 0，模型加载或属性查询失败返回负值。
+ */
 int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx);
 
+/** @brief 释放张量属性和 RKNN 上下文。调用前须确保没有正在执行的推理。 */
 int release_yolov8_model(rknn_app_context_t *app_ctx);
 
+/**
+ * @brief 对一帧图像执行等比缩放补边、RKNN 推理和检测框解码。
+ * @param[in] app_ctx 已初始化的模型上下文，同一上下文的推理调用须串行执行。
+ * @param[in] img 待检测的原图，调用方在推理期间保持像素有效。
+ * @param[out] od_results 原图坐标下的检测框、类别和置信度。
+ * @return 成功返回 0，预处理或 RKNN 调用失败返回负值。目标数见 od_results->count。
+ */
 int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
                            object_detect_result_list *od_results);
 

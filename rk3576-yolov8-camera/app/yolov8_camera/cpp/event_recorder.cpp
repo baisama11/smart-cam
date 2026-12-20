@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief 根据手动请求和人物检测结果录制 H.264 视频，并发布完成封装的 MP4。
+ * 从 process_frame 查看触发条件，从 push_frame 查看时间戳，从 finish 查看收尾流程。
+ */
 #include "event_recorder.h"
 
 #include <gst/app/gstappsrc.h>
@@ -23,12 +28,15 @@ constexpr auto kManualDuration = std::chrono::seconds(10);
 constexpr auto kPersonTail = std::chrono::seconds(3);
 constexpr auto kClipLimit = std::chrono::seconds(60);
 constexpr guint64 kQueueLimit = 12;
+
+// appsrc 接收采集线程送来的 RGB 帧，随后转为 I420，经 x264 软件编码并封装成 MP4。
 constexpr char kPipeline[] =
     "appsrc name=frames format=time is-live=true block=false "
     "! videoconvert ! video/x-raw,format=I420 "
     "! x264enc speed-preset=ultrafast tune=zerolatency bitrate=2000 key-int-max=30 "
     "! h264parse ! mp4mux faststart=true ! filesink name=output sync=false";
 
+// 列表与回放共用文件名规则，排除目录分隔符和未完成的 .mp4.part 文件。
 bool recording_name(const std::string &name)
 {
     if (name.size() < 5 || name.compare(name.size() - 4, 4, ".mp4") != 0 || name.front() < '0' ||
@@ -57,11 +65,6 @@ EventRecorder::~EventRecorder()
     }
 }
 
-/**
- * @brief 初始化录像管线所需插件，并打开用于保存和回放录像的目录。
- * @param[in] directory 录像保存目录。
- * @return 目录和管线准备成功时返回 true。
- */
 bool EventRecorder::open(const char *directory)
 {
     GError *error = nullptr;
@@ -70,6 +73,7 @@ bool EventRecorder::open(const char *directory)
         g_clear_error(&error);
         return false;
     }
+    // 这里仅试建管线。等到真正开录时，start() 才能用首帧尺寸配置输入格式。
     auto *check = gst_parse_launch(kPipeline, &error);
     if (check) {
         gst_object_unref(check);
@@ -93,21 +97,16 @@ bool EventRecorder::open(const char *directory)
     return true;
 }
 
-// HTTP 线程只投递手动录制请求，实际录制由采集线程启动。
 bool EventRecorder::request_manual()
 {
     State idle = State::Idle;
     return state_.compare_exchange_strong(idle, State::Requested);
 }
 
-/**
- * @brief 按检测结果处理当前帧，用同一次采集和画框的结果生成录像。
- * @param[in] image 已绘制检测结果的 RGB 图像。
- * @param[in] person 当前帧是否检测到人。
- */
 void EventRecorder::process_frame(const image_buffer_t &image, bool person)
 {
     const auto now = Clock::now();
+    // 连续检测到人才触发自动录像。用最后一次出现的时间容忍短暂漏检。
     consecutive_person_ = person ? std::min(consecutive_person_ + 1, kPersonFrames) : 0;
     if (person) {
         last_person_ = now;
@@ -119,6 +118,7 @@ void EventRecorder::process_frame(const image_buffer_t &image, bool person)
         if (state_.compare_exchange_strong(idle, State::Person)) {
             mode = State::Person;
         } else {
+            // 如果 HTTP 线程先提交了手动请求，原子比较失败会把最新状态写回 idle。
             mode = idle;
         }
     }
@@ -200,7 +200,7 @@ bool EventRecorder::start(const image_buffer_t &image, Clock::time_point now, St
     return true;
 }
 
-// 复制相机将复用的像素，给 GStreamer 独立的缓冲区和单调时钟时间戳。
+// 采集线程下一次取帧会覆盖 RGB 数据，异步编码需要一份独立的像素副本。
 bool EventRecorder::push_frame(const image_buffer_t &image, Clock::time_point now)
 {
     if (auto *message = gst_bus_pop_filtered(bus_, GST_MESSAGE_ERROR)) {
@@ -213,6 +213,7 @@ bool EventRecorder::push_frame(const image_buffer_t &image, Clock::time_point no
         std::fprintf(stderr, "[recording] camera frame format changed\n");
         return false;
     }
+    // 编码积压达到上限时让调用方放弃当前片段，限制排队图像占用的内存。
     if (gst_app_src_get_current_level_buffers(GST_APP_SRC(source_)) >= kQueueLimit) {
         std::fprintf(stderr, "[recording] encoder queue is full\n");
         return false;
@@ -226,6 +227,7 @@ bool EventRecorder::push_frame(const image_buffer_t &image, Clock::time_point no
         return false;
     }
 
+    // 输入每行只有有效像素，GStreamer 的每行还可能包含对齐填充。
     const auto row_bytes = static_cast<std::size_t>(image.width) * 3;
     const auto stride = static_cast<std::size_t>(video_info_.stride[0]);
     for (int row = 0; row < image.height; ++row) {
@@ -233,22 +235,25 @@ bool EventRecorder::push_frame(const image_buffer_t &image, Clock::time_point no
         std::memset(map.data + row * stride + row_bytes, 0, stride - row_bytes);
     }
     gst_buffer_unmap(buffer, &map);
+
+    // PTS 表示相对本片段起点的显示时间，保留实际帧间隔。
     const auto pts = std::chrono::duration_cast<std::chrono::nanoseconds>(now - started_).count();
     GST_BUFFER_PTS(buffer) = static_cast<GstClockTime>(pts);
     GST_BUFFER_DURATION(buffer) = last_pts_ == GST_CLOCK_TIME_NONE
                                       ? GST_SECOND / kFrameRate
                                       : GST_BUFFER_PTS(buffer) - last_pts_;
     last_pts_ = GST_BUFFER_PTS(buffer);
+    // appsrc 接管 buffer 的所有权，即使推送失败也无需再次释放。
     return gst_app_src_push_buffer(GST_APP_SRC(source_), buffer) == GST_FLOW_OK;
 }
 
-/** @brief 结束当前录像并等待 MP4 写完，供录满、相机中断及正常退出时调用。 */
 void EventRecorder::finish()
 {
     consecutive_person_ = 0;
     if (!pipeline_) {
         return;
     }
+    // 发送流结束信号（EOS）后，等待管线处理剩余帧并写完 MP4。等待会阻塞调用线程。
     bool completed = false;
     if (last_pts_ != GST_CLOCK_TIME_NONE &&
         gst_app_src_end_of_stream(GST_APP_SRC(source_)) == GST_FLOW_OK) {
@@ -265,6 +270,7 @@ void EventRecorder::finish()
     close_clip(completed);
 }
 
+// 正常结束和中途失败共用此出口，兼顾 start() 只创建了部分资源的情况。
 void EventRecorder::close_clip(bool completed)
 {
     if (pipeline_) {
@@ -282,6 +288,7 @@ void EventRecorder::close_clip(bool completed)
     }
     if (!temporary_path_.empty()) {
         if (completed) {
+            // 先用硬链接发布最终文件，再移除临时文件名，避免回放端读到半成品。
             const std::string final_path = temporary_path_.substr(0, temporary_path_.size() - 5);
             if (link(temporary_path_.c_str(), final_path.c_str()) == 0) {
                 std::printf("[recording] saved %s\n", final_path.c_str());
@@ -301,10 +308,10 @@ void EventRecorder::close_clip(bool completed)
     state_.store(State::Idle);
 }
 
-// 只枚举已经完成封装的录像，按文件名中的 UTC 时间倒序排列。
 std::vector<std::string> EventRecorder::recordings() const
 {
     std::vector<std::string> names;
+    // 每次刷新独立打开目录，从头枚举。closedir() 会一并关闭交给 fdopendir() 的描述符。
     const int descriptor = openat(directory_fd_, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (descriptor < 0) {
         return names;

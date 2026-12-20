@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief 通过 V4L2 采集 NV12，优先用 RGA 转成检测器可读的 RGB。
+ * Camera::open 准备一组驱动缓冲区，Camera::read 轮流取回、转换和归还这些缓冲区。
+ */
 #include "camera.h"
 
 #include "im2d.h"
@@ -36,17 +41,12 @@ unsigned char rgb_channel(int value)
 
 } // namespace
 
-/**
- * @brief 停止采集，释放 RGA 导入资源，再解除 mmap 映射并关闭相机。
- */
 Camera::~Camera()
 {
     close();
 }
 
-/**
- * @brief 关闭当前采集并恢复到可重新打开相机的状态。
- */
+// 先停流并释放 RGA 句柄，再解除映射、关闭设备。open() 中途失败时也能清理。
 void Camera::close()
 {
     if (streaming_) {
@@ -66,12 +66,6 @@ void Camera::close()
     rga_reported_ = false;
 }
 
-/**
- * @brief 关闭上一次采集后，重新配置 NV12 缓冲区和 RGA 并启动采集。
- *
- * @param[in] device V4L2 设备路径，例如 /dev/video11。
- * @return 采集启动成功返回 true，配置或开流失败时返回 false。
- */
 bool Camera::open(const char *device)
 {
     close();
@@ -81,6 +75,7 @@ bool Camera::open(const char *device)
         return false;
     }
 
+    // 先确认当前节点支持流式采集，再选择单平面或多平面接口。
     v4l2_capability capability{};
     if (camera_ioctl(fd_, VIDIOC_QUERYCAP, &capability) < 0) {
         std::perror("VIDIOC_QUERYCAP");
@@ -113,6 +108,7 @@ bool Camera::open(const char *device)
         return false;
     }
 
+    // 驱动可能调整请求的 1280×720。按返回格式分配 RGB 内存，按实际行跨度读 NV12。
     const auto &single = format.fmt.pix;
     const auto &multi = format.fmt.pix_mp;
     const auto width = multiplanar_ ? multi.width : single.width;
@@ -138,6 +134,7 @@ bool Camera::open(const char *device)
              (ycbcr == V4L2_YCBCR_ENC_DEFAULT && color_space == V4L2_COLORSPACE_REC709);
     rgb_.resize(size);
 
+    // 申请 4 个缓冲区。驱动通过 request.count 返回实际可用数量。
     v4l2_requestbuffers request{};
     request.count = 4;
     request.type = type_;
@@ -150,6 +147,7 @@ bool Camera::open(const char *device)
         std::fprintf(stderr, "%s returned no capture buffers\n", device);
         return false;
     }
+    // 逐个查询和映射缓冲区，再用 QBUF 把空缓冲区交给驱动，全部就绪后开流。
     buffers_.reserve(request.count);
     for (unsigned int i = 0; i < request.count; ++i) {
         v4l2_plane plane{};
@@ -188,17 +186,11 @@ bool Camera::open(const char *device)
     return true;
 }
 
-/**
- * @brief 取出一帧 NV12，转成 RGB 后把原始缓冲区归还给 V4L2。
- *
- * @param[out] image RGB 帧描述。像素由 Camera 管理，下次取帧会覆盖。
- * @param[out] timing 可选的等待及转色耗时。传 nullptr 时跳过记录。
- * @return 成功得到有效帧时返回 true，等待超时或取帧失败时返回 false。
- */
 bool Camera::read(image_buffer_t &image, CameraFrameTiming *timing)
 {
     using Clock = std::chrono::steady_clock;
 
+    // poll 最多等待 3 秒。就绪后由 DQBUF 取回已填好图像的缓冲区索引。
     pollfd ready{fd_, POLLIN, 0};
     const auto wait_started = Clock::now();
     const int result = poll(&ready, 1, 3000);
@@ -235,6 +227,7 @@ bool Camera::read(image_buffer_t &image, CameraFrameTiming *timing)
     const auto &mapped = buffers_[buffer.index];
     const std::size_t offset = multiplanar_ ? plane.data_offset : 0;
     const std::size_t used = multiplanar_ ? plane.bytesused : buffer.bytesused;
+    // NV12 有 height_ 行亮度和 height_ / 2 行色度。末行只需覆盖有效像素。
     const std::size_t required = stride_ * (height_ + height_ / 2 - 1) + width_;
     const bool valid = !(buffer.flags & V4L2_BUF_FLAG_ERROR) && used <= mapped.size &&
                        offset <= used && used - offset >= required;
@@ -245,6 +238,7 @@ bool Camera::read(image_buffer_t &image, CameraFrameTiming *timing)
             timing->conversion = Clock::now() - conversion_started;
         }
     }
+    // 即使本帧不完整也要归还缓冲区。QBUF 后驱动可覆盖 NV12，后续只访问 rgb_。
     if (camera_ioctl(fd_, VIDIOC_QBUF, &buffer) < 0) {
         std::perror("VIDIOC_QBUF");
         return false;
@@ -391,6 +385,7 @@ void Camera::convert_rgb(const Buffer &buffer, std::size_t offset)
         if (offset != 0) {
             std::fprintf(stderr, "[camera] NV12 -> RGB: CPU (capture buffer has a data offset)\n");
         }
+        // RGA 按缓冲区起点读数据。存在偏移或硬件转换失败时，本次开流余下帧改用 CPU。
         release_rga_conversion();
     }
     convert_rgb_cpu(static_cast<const unsigned char *>(buffer.address) + offset);

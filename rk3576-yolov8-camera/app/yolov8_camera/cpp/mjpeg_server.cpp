@@ -8,6 +8,8 @@
  */
 #include "mjpeg_server.h"
 
+#include "web_pages.h"
+
 #include "camera.h"
 #include "detection.h"
 #include "turbojpeg.h"
@@ -44,126 +46,6 @@ using Clock = std::chrono::steady_clock;
 
 constexpr unsigned short kPort = 8080;
 constexpr unsigned int kFramesPerReport = 100;
-
-// GET / 只返回页面。浏览器解析 <img> 时另发 GET /stream.mjpg，请求连续图像。
-constexpr char kPage[] =
-    "<!doctype html><html lang=en><meta charset=utf-8>"
-    "<meta name=viewport content='width=device-width,initial-scale=1'>"
-    "<link rel=icon href='data:,'><title>YOLOv8 Camera</title>"
-    "<body><img src='/stream.mjpg' alt='Camera preview' style='max-width:100%;height:auto'></body></html>";
-#ifdef ENABLE_RECORDING
-// 事件页面额外用 POST /record 请求手动录像，用 GET /recordings 刷新已保存的列表。
-constexpr char kEventsPage[] = R"html(
-<!doctype html>
-<html lang="zh-CN">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="icon" href="data:,">
-<title>AI 相机</title>
-<style>
-:root { color-scheme: dark; font-family: Inter, system-ui, sans-serif; background: #101315; color: #edf0ed }
-body { max-width: 1120px; margin: 0 auto; padding: clamp(16px, 4vw, 40px) }
-header, .actions { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px }
-h1 { margin: 0; font-size: 1.65rem }
-h2 { margin: 0; font-size: 1.05rem }
-main { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); gap: 18px; margin-top: 20px }
-section { min-width: 0; background: #191e20; border: 1px solid #333c3b; border-radius: 12px; padding: 16px }
-img, video { display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #0b0e10; border-radius: 7px; margin-top: 12px }
-video[hidden] { display: none }
-button, a { font: inherit; color: #a7f3d0 }
-button { cursor: pointer; background: #222d2a; border: 1px solid #486158; padding: 7px 10px; border-radius: 6px }
-button:disabled { opacity: .65; cursor: wait }
-ol { max-height: 18rem; overflow: auto; padding-left: 1.5em; overflow-wrap: anywhere }
-li { margin: .65rem 0 }
-#status { min-height: 1.5em; color: #c1ceca; margin-bottom: 0 }
-small { color: #aabbb4 }
-@media (max-width: 760px) { main { grid-template-columns: 1fr } }
-</style>
-<header>
-  <h1>AI 相机</h1>
-  <button id="record" type="button">录制 10 秒</button>
-</header>
-<p id="status" role="status"></p>
-<main>
-  <section>
-    <h2>实时预览</h2>
-    <img id="preview" src="/stream.mjpg" alt="带检测框的实时画面">
-  </section>
-  <section>
-    <div class="actions"><h2>录像</h2><button id="refresh" type="button">刷新</button></div>
-    <small>按录制时间排序 · UTC</small>
-    <p id="empty" hidden>暂无已完成的录像。</p>
-    <video id="player" controls preload="metadata" playsinline hidden></video>
-    <ol id="clips"></ol>
-  </section>
-</main>
-<script>
-const preview = document.getElementById('preview');
-const player = document.getElementById('player');
-const list = document.getElementById('clips');
-const empty = document.getElementById('empty');
-const status = document.getElementById('status');
-const record = document.getElementById('record');
-let shown = '';
-let refreshing = false;
-
-async function refresh() {
-    if (refreshing) return;
-    refreshing = true;
-    try {
-        const response = await fetch('/recordings');
-        if (!response.ok) throw new Error();
-        const names = await response.json();
-        const signature = names.join('\n');
-        if (signature !== shown) {
-            shown = signature;
-            list.replaceChildren(...names.map(name => {
-                const item = document.createElement('li');
-                const link = document.createElement('a');
-                link.href = '/recordings/' + encodeURIComponent(name);
-                link.textContent = name;
-                link.onclick = event => {
-                    if (event.ctrlKey || event.metaKey || event.shiftKey) return;
-                    event.preventDefault();
-                    player.src = link.href;
-                    player.hidden = false;
-                    player.play().catch(() => {});
-                };
-                item.append(link);
-                return item;
-            }));
-        }
-        empty.hidden = names.length !== 0;
-    } catch {
-        status.textContent = '读取录像列表失败，请刷新重试。';
-    } finally {
-        refreshing = false;
-    }
-}
-
-preview.addEventListener('error', () => {
-    setTimeout(() => { preview.src = '/stream.mjpg?' + Date.now(); }, 2500);
-});
-record.onclick = async () => {
-    record.disabled = true;
-    try {
-        const response = await fetch('/record', {method: 'POST'});
-        status.textContent = response.ok
-            ? '已请求手动录像，保存后会出现在列表中。'
-            : response.status === 409 ? '当前已有录像正在进行。' : '无法开始录像。';
-    } catch {
-        status.textContent = '录像请求失败，请检查连接。';
-    } finally {
-        record.disabled = false;
-    }
-};
-document.getElementById('refresh').onclick = refresh;
-refresh();
-setInterval(refresh, 3000);
-</script>
-</html>
-)html";
-#endif
 
 // 信号处理函数只设置无锁的退出标志，唤醒和回收线程交给主循环。
 static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "signal handler needs a lock-free atomic bool");

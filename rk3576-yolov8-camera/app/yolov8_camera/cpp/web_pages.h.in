@@ -1,0 +1,13 @@
+#pragma once
+
+/**
+ * @brief 摄像头实时预览页面
+ */
+constexpr char kPage[] = R"html(@PREVIEW_HTML@)html";
+
+#ifdef ENABLE_RECORDING
+/**
+ * @brief 实时预览、手动录像与录像回放页面
+ */
+constexpr char kEventsPage[] = R"html(@EVENTS_HTML@)html";
+#endif

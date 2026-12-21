@@ -11,6 +11,16 @@ set(UTILS "${PROJECT_ROOT}/utils")
 add_subdirectory("${PROJECT_ROOT}/3rdparty" third_party)
 find_package(Threads REQUIRED)
 
+# 网页修改后重新生成内嵌页面，开发板无需单独部署 HTML。
+set(WEB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../web")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${WEB_DIR}/preview.html"
+    "${WEB_DIR}/events.html"
+)
+file(READ "${WEB_DIR}/preview.html" PREVIEW_HTML)
+file(READ "${WEB_DIR}/events.html" EVENTS_HTML)
+configure_file(web_pages.h.in web_pages.h @ONLY)
+
 add_executable(yolov8_camera
     main.cpp
     camera.cpp
@@ -24,7 +34,10 @@ add_executable(yolov8_camera
 )
 target_compile_features(yolov8_camera PRIVATE cxx_std_11)
 target_include_directories(yolov8_camera PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}" "${UTILS}" ${VENDOR_INCLUDES}
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    "${UTILS}"
+    ${VENDOR_INCLUDES}
 )
 target_link_libraries(yolov8_camera PRIVATE
     ${VENDOR_LIBRARIES} Threads::Threads "${CMAKE_DL_LIBS}" m

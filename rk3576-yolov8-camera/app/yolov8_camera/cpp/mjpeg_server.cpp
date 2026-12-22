@@ -13,19 +13,16 @@
 #include "camera.h"
 #include "detection.h"
 #include "network/http.h"
+#include "network/tcp.h"
+#include "unique_fd.h"
 #include "turbojpeg.h"
 #ifdef ENABLE_RECORDING
 #include "event_recorder.h"
 #endif
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <netinet/in.h>
 
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -34,7 +31,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -46,24 +45,6 @@ constexpr unsigned int kFramesPerReport = 100;
 // 信号处理函数只设置无锁的退出标志，唤醒和回收线程交给主循环。
 static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "signal handler needs a lock-free atomic bool");
 std::atomic<bool> stopping{false};
-
-// 每个对象独占一个文件描述符。循环中的 continue 和错误返回也会触发关闭。
-struct Descriptor {
-    explicit Descriptor(int value) : fd(value)
-    {
-    }
-
-    ~Descriptor()
-    {
-        if (fd >= 0) {
-            close(fd);
-        }
-    }
-
-    Descriptor(const Descriptor &) = delete;
-    Descriptor &operator=(const Descriptor &) = delete;
-    const int fd;
-};
 
 // 一帧 JPEG 与产生它的分段耗时一起交给发送线程，跳帧时统计仍与画面对应。
 struct PreviewFrame {
@@ -303,32 +284,37 @@ void serve_stream(int fd, Preview &preview)
     }
 }
 
-// 预览线程独占一个复制出的描述符，主循环处理下一次请求时可以安全关闭原描述符。
-bool start_viewer(int fd, Preview &preview, std::thread &viewer)
+/**
+ * @brief 将预览连接移交给发送线程。调用前已确认没有其他活跃预览。
+ * @param[in] socket 独占本次预览的已连接套接字。
+ * @param[in,out] preview 采集和发送线程共享的最新帧。
+ * @param[in,out] viewer 回收上一次预览线程后再启动新线程。
+ */
+void start_viewer(UniqueFd socket, Preview &preview, std::thread &viewer)
 {
-    if (preview.active) {
-        return false;
-    }
     if (viewer.joinable()) {
         viewer.join();
-    }
-
-    const int viewer_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    if (viewer_fd < 0) {
-        return false;
     }
     {
         std::lock_guard<std::mutex> lock(preview.mutex);
         // 新连接从下一张图开始，避免先显示上次预览遗留的画面。
         preview.latest.reset();
     }
+
     preview.active.store(true);
-    viewer = std::thread([viewer_fd, &preview] {
-        const Descriptor connection(viewer_fd);
-        serve_stream(connection.fd, preview);
+    try {
+        // C++11 的 std::thread 按值接收移动参数，线程退出时自动关闭连接。
+        viewer = std::thread(
+            [&preview](UniqueFd connection) {
+                serve_stream(connection.get(), preview);
+                preview.active.store(false);
+            },
+            std::move(socket));
+    } catch (const std::system_error &error) {
+        // 线程未启动时由局部对象或线程参数释放连接，允许浏览器重新连接。
         preview.active.store(false);
-    });
-    return true;
+        std::fprintf(stderr, "Cannot start preview thread: %s\n", error.what());
+    }
 }
 
 #ifdef ENABLE_RECORDING
@@ -349,19 +335,22 @@ void serve_recordings(const http::Connection &client, const EventRecorder &recor
 
 /**
  * @brief 根据请求方法和路径选择相机业务。HTTP 模块负责接收、解析和发送。
- * @param[in] fd 主循环持有的已连接套接字。
+ * @param[in] socket 接管本次连接，普通请求在函数退出时自动关闭。
  * @param[in,out] preview 采集线程与预览线程共用的最新帧。
  * @param[in,out] viewer 当前预览的发送线程。
  * @param[in,out] recorder 普通预览模式下为空。
  */
-void handle_client(int fd, Preview &preview, std::thread &viewer, EventRecorder *recorder)
+void handle_client(UniqueFd socket, Preview &preview, std::thread &viewer, EventRecorder *recorder)
 {
-    const http::Connection client(fd, stopping);
+    const http::Connection client(socket.get(), stopping);
     const auto request = client.read_request();
 
     if (request.method == "GET" && request.path == "/stream.mjpg") {
-        if (!start_viewer(fd, preview, viewer)) {
+        if (preview.active) {
             client.send_response("503 Service Unavailable");
+        } else {
+            // 转交后主线程不再读写或关闭这条连接。
+            start_viewer(std::move(socket), preview, viewer);
         }
         return;
     }
@@ -392,8 +381,8 @@ void handle_client(int fd, Preview &preview, std::thread &viewer, EventRecorder 
     const auto prefix_size = sizeof(kPrefix) - 1;
     if (recorder && (request.method == "GET" || request.method == "HEAD") &&
         request.path.compare(0, prefix_size, kPrefix) == 0) {
-        const Descriptor file(recorder->open_recording(request.path.substr(prefix_size)));
-        client.send_file(file.fd, request, "video/mp4");
+        const UniqueFd file(recorder->open_recording(request.path.substr(prefix_size)));
+        client.send_file(file.get(), request, "video/mp4");
         return;
     }
 #else
@@ -419,26 +408,8 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
 #else
     (void)recordings_directory;
 #endif
-    const Descriptor listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
-    if (listener.fd < 0) {
-        std::perror("socket");
-        return false;
-    }
-    const int reuse = 1;
-    if (setsockopt(listener.fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
-        std::perror("setsockopt reuse address");
-        return false;
-    }
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    address.sin_port = htons(kPort);
-    if (bind(listener.fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0) {
-        std::perror("bind HTTP listener");
-        return false;
-    }
-    if (listen(listener.fd, 4) < 0) {
-        std::perror("listen HTTP listener");
+    const auto listener = net::listen_tcp(INADDR_ANY, kPort);
+    if (!listener) {
         return false;
     }
 
@@ -464,34 +435,15 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
     std::fflush(stdout);
     bool success = true;
 
-    // 主线程定期从 poll 返回检查退出标志，未收到新连接时也能结束服务。
     while (!stopping.load()) {
-        pollfd readable{listener.fd, POLLIN, 0};
-        const auto ready = poll(&readable, 1, 200);
-        if (ready == 0 || (ready < 0 && errno == EINTR)) {
-            continue;
-        }
-        if (ready < 0) {
-            std::perror("poll HTTP listener");
-            success = false;
+        auto client = net::accept_client(listener, stopping);
+        if (!client) {
+            success = stopping.load();
             break;
         }
-        const Descriptor client(accept4(listener.fd, nullptr, nullptr, SOCK_CLOEXEC));
-        if (client.fd < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                continue;
-            }
-            std::perror("accept");
-            success = false;
-            break;
-        }
-        const timeval timeout{2, 0};
-        if (setsockopt(client.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
-            std::perror("setsockopt send timeout");
-            continue;
-        }
-        handle_client(client.fd, preview, viewer, recorder);
+        handle_client(std::move(client), preview, viewer, recorder);
     }
+
     // 唤醒可能正在等新帧的发送线程。所有线程退出后才销毁预览状态和压缩器。
     stopping.store(true);
     preview.available.notify_all();

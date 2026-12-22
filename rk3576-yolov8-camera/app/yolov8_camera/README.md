@@ -61,7 +61,7 @@ cd install/rk3576_linux_aarch64/yolov8_camera
 
 ## HTTP 模块与本地自测
 
-从 [mjpeg_server.cpp](cpp/mjpeg_server.cpp) 的 `handle_client()` 看请求如何分发。主循环持有套接字，预览线程使用独立的描述符。[network/http.cpp](cpp/network/http.cpp) 借用套接字，读取请求头、解析方法和路径，再按需发送响应。每条连接处理一次请求，`POST /record` 仅触发录像，无需等待正文。
+从 [mjpeg_server.cpp](cpp/mjpeg_server.cpp) 的 `handle_client()` 看请求如何分发。[network/http.cpp](cpp/network/http.cpp) 借用套接字，读取请求头、解析方法和路径，再按需发送响应。每条连接处理一次请求，`POST /record` 仅触发录像，无需等待正文。
 
 录像文件由录像器打开。[network/http_file.cpp](cpp/network/http_file.cpp) 根据 `Range` 选择发送区间，`HEAD` 请求只返回响应头。此文件仅在启用录像时参与相机编译。
 
@@ -73,4 +73,20 @@ g++ -std=c++11 -Wall -Wextra -DENABLE_RECORDING -Iapp/yolov8_camera/cpp \
     app/yolov8_camera/tests/http_test.cpp app/yolov8_camera/cpp/network/http.cpp \
     app/yolov8_camera/cpp/network/http_file.cpp -o build/http_test
 ./build/http_test
+```
+
+### 套接字的关闭责任
+
+[network/tcp.cpp](cpp/network/tcp.cpp) 负责监听、等待连接和设置发送超时。主线程始终持有监听套接字。每次接受连接后，[UniqueFd](cpp/unique_fd.h) 用移动语义转交客户端描述符，`get()` 只借出编号。
+
+- 普通请求由 `handle_client()` 持有连接，响应结束或提前返回时自动关闭。
+- 预览请求通过 `std::move` 将同一个描述符交给发送线程，线程退出时自动关闭。已有预览时，新请求收到 503。
+
+在工程根目录运行以下命令。测试在本机回环地址使用临时端口，检查移动、重复连接、跨线程发送和空闲退出。
+
+```bash
+mkdir -p build
+g++ -std=c++11 -Wall -Wextra -pthread -Iapp/yolov8_camera/cpp \
+    app/yolov8_camera/tests/tcp_test.cpp app/yolov8_camera/cpp/network/tcp.cpp -o build/tcp_test
+timeout 8s ./build/tcp_test
 ```

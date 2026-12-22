@@ -27,6 +27,7 @@ add_executable(yolov8_camera
     detection.cpp
     mjpeg_server.cpp
     network/http.cpp
+    network/tcp.cpp
     postprocess.cc
     rknpu2/yolov8.cc
     "${UTILS}/file_utils.c"

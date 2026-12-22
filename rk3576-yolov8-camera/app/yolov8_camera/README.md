@@ -58,3 +58,19 @@ cd install/rk3576_linux_aarch64/yolov8_camera
 打开 `http://板子IP:8080/`，可看实时预览、按「录制 10 秒」手动录制、查看已保存的录像并回放。程序每次只录一段，退出时用 `Ctrl+C` 让当前文件完成封装。历史录像由用户管理。
 
 可以先关掉浏览器，在摄像头前走过并离开三秒，再打开网页检查 `person` 录像。另用手动按钮录一段，并用 `ffprobe` 确认视频编码和时长。
+
+## HTTP 模块与本地自测
+
+从 [mjpeg_server.cpp](cpp/mjpeg_server.cpp) 的 `handle_client()` 看请求如何分发。主循环持有套接字，预览线程使用独立的描述符。[network/http.cpp](cpp/network/http.cpp) 借用套接字，读取请求头、解析方法和路径，再按需发送响应。每条连接处理一次请求，`POST /record` 仅触发录像，无需等待正文。
+
+录像文件由录像器打开。[network/http_file.cpp](cpp/network/http_file.cpp) 根据 `Range` 选择发送区间，`HEAD` 请求只返回响应头。此文件仅在启用录像时参与相机编译。
+
+在 WSL 的相机工程根目录运行以下命令。测试使用本地套接字和临时文件，覆盖预览重连、请求头长度边界、二进制响应和分段回放，无需开发板、模型或 GStreamer。
+
+```bash
+mkdir -p build
+g++ -std=c++11 -Wall -Wextra -DENABLE_RECORDING -Iapp/yolov8_camera/cpp \
+    app/yolov8_camera/tests/http_test.cpp app/yolov8_camera/cpp/network/http.cpp \
+    app/yolov8_camera/cpp/network/http_file.cpp -o build/http_test
+./build/http_test
+```

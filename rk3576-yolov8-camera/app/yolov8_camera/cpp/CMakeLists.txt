@@ -26,6 +26,7 @@ add_executable(yolov8_camera
     camera.cpp
     detection.cpp
     mjpeg_server.cpp
+    network/http.cpp
     postprocess.cc
     rknpu2/yolov8.cc
     "${UTILS}/file_utils.c"
@@ -60,7 +61,7 @@ if (ENABLE_RECORDING)
     pkg_check_modules(GSTREAMER_RECORDING REQUIRED IMPORTED_TARGET
         gstreamer-app-1.0>=1.20 gstreamer-video-1.0
     )
-    target_sources(yolov8_camera PRIVATE event_recorder.cpp)
+    target_sources(yolov8_camera PRIVATE event_recorder.cpp network/http_file.cpp)
     target_compile_definitions(yolov8_camera PRIVATE ENABLE_RECORDING)
     target_link_libraries(yolov8_camera PRIVATE PkgConfig::GSTREAMER_RECORDING)
 endif()

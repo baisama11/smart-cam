@@ -12,6 +12,7 @@
 
 #include "camera.h"
 #include "detection.h"
+#include "network/http.h"
 #include "turbojpeg.h"
 #ifdef ENABLE_RECORDING
 #include "event_recorder.h"
@@ -20,9 +21,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <strings.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -30,10 +29,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
-#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -69,12 +65,6 @@ struct Descriptor {
     const int fd;
 };
 
-struct Request {
-    std::string method;
-    std::string path;
-    std::string range;
-};
-
 // 一帧 JPEG 与产生它的分段耗时一起交给发送线程，跳帧时统计仍与画面对应。
 struct PreviewFrame {
     std::unique_ptr<unsigned char, decltype(&tjFree)> jpeg{nullptr, tjFree};
@@ -106,85 +96,6 @@ struct StreamTiming {
 void stop_server(int)
 {
     stopping.store(true);
-}
-
-// 发送完整的数据段，处理 TCP 单次 send 只写出一部分的情况。
-bool send_bytes(int fd, const void *data, std::size_t size)
-{
-    const auto *bytes = static_cast<const char *>(data);
-    while (size > 0 && !stopping.load()) {
-        const auto sent = send(fd, bytes, size, MSG_NOSIGNAL);
-        if (sent < 0 && errno == EINTR) {
-            continue;
-        }
-        if (sent <= 0) {
-            return false;
-        }
-        bytes += sent;
-        size -= static_cast<std::size_t>(sent);
-    }
-    return size == 0;
-}
-
-// 对于网页、状态和列表这类长度已知的响应，按 Content-Length 一次构造响应头。
-void send_response(int fd, const char *status, const char *type = "text/plain",
-                   const std::string &body = {})
-{
-    const auto header =
-        std::string("HTTP/1.1 ") + status +
-        "\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: " + type +
-        "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
-    if (send_bytes(fd, header.data(), header.size())) {
-        send_bytes(fd, body.data(), body.size());
-    }
-}
-
-// 只读取请求头，解析方法、路径和录像回放需要的 Range。
-Request read_request(int fd)
-{
-    const auto deadline = Clock::now() + std::chrono::seconds(3);
-    std::string data;
-    char chunk[1024];
-    std::size_t header_end = std::string::npos;
-    while (!stopping.load() && data.size() < 8192 && Clock::now() < deadline) {
-        const auto received = recv(fd, chunk, sizeof(chunk), 0);
-        if (received <= 0) {
-            return {};
-        }
-        data.append(chunk, static_cast<std::size_t>(received));
-        header_end = data.find("\r\n\r\n");
-        if (header_end != std::string::npos) {
-            break;
-        }
-    }
-    if (header_end == std::string::npos || header_end > 8192) {
-        return {};
-    }
-    const auto first_line = data.find("\r\n");
-    const auto method_end = data.find(' ');
-    const auto path_end = data.find(' ', method_end + 1);
-    if (method_end == std::string::npos || path_end >= first_line ||
-        data.compare(path_end + 1, 5, "HTTP/") != 0) {
-        return {};
-    }
-
-    Request request;
-    request.method = data.substr(0, method_end);
-    request.path = data.substr(method_end + 1, path_end - method_end - 1);
-    request.path = request.path.substr(0, request.path.find('?'));
-    for (auto line = first_line + 2; line < header_end;) {
-        const auto next = data.find("\r\n", line);
-        if (next - line >= 6 && strncasecmp(data.c_str() + line, "Range:", 6) == 0) {
-            const auto value = data.find_first_not_of(" \t", line + 6);
-            if (value < next) {
-                request.range = data.substr(value, next - value);
-                request.range.erase(request.range.find_last_not_of(" \t") + 1);
-            }
-            break;
-        }
-        line = next + 2;
-    }
-    return request;
 }
 
 /**
@@ -338,11 +249,12 @@ void report_frame(const PreviewFrame &frame, Clock::time_point sent_at, Clock::d
 
 /**
  * @brief 在同一个 HTTP 响应中逐帧发送 JPEG，连接断开、等待超时或服务停止时退出。
- * @param[in] client 发送线程持有的客户端套接字。
+ * @param[in] fd 发送线程持有的客户端套接字。
  * @param[in,out] preview 共享预览状态，采集线程通过 available 通知新帧。
  */
-void serve_stream(int client, Preview &preview)
+void serve_stream(int fd, Preview &preview)
 {
+    const http::Connection client(fd, stopping);
     constexpr char kHeader[] = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n";
     std::shared_ptr<const PreviewFrame> frame;
@@ -366,7 +278,7 @@ void serve_stream(int client, Preview &preview)
         }
         // 网络发送可能阻塞，必须在释放预览锁后进行。
         if (!sent_header) {
-            if (!send_bytes(client, kHeader, sizeof(kHeader) - 1)) {
+            if (!client.send_bytes(kHeader, sizeof(kHeader) - 1)) {
                 return;
             }
             sent_header = true;
@@ -378,114 +290,50 @@ void serve_stream(int client, Preview &preview)
                                           "Content-Length: %lu\r\n\r\n",
                                           frame->jpeg_size);
         const auto started = Clock::now();
-        if (!send_bytes(client, part, length) ||
-            !send_bytes(client, frame->jpeg.get(), frame->jpeg_size) ||
-            !send_bytes(client, "\r\n", 2)) {
+        if (!client.send_bytes(part, length) ||
+            !client.send_bytes(frame->jpeg.get(), frame->jpeg_size) ||
+            !client.send_bytes("\r\n", 2)) {
             return;
         }
         const auto sent_at = Clock::now();
         report_frame(*frame, sent_at, sent_at - started, total, window_started);
     }
     if (!sent_header) {
-        send_response(client, "503 Service Unavailable");
+        client.send_response("503 Service Unavailable");
     }
 }
 
-#ifdef ENABLE_RECORDING
-bool parse_number(const std::string &value, std::uint64_t &number)
+// 预览线程独占一个复制出的描述符，主循环处理下一次请求时可以安全关闭原描述符。
+bool start_viewer(int fd, Preview &preview, std::thread &viewer)
 {
-    if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) {
+    if (preview.active) {
         return false;
     }
-    errno = 0;
-    number = std::strtoull(value.c_str(), nullptr, 10);
-    return errno != ERANGE;
-}
+    if (viewer.joinable()) {
+        viewer.join();
+    }
 
-// 支持浏览器回放时常用的单段 Range 请求，包括从指定位置到文件末尾。
-bool parse_range(const std::string &range, std::uint64_t size, std::uint64_t &first,
-                 std::uint64_t &last)
-{
-    const auto dash = range.find('-', 6);
-    if (range.compare(0, 6, "bytes=") != 0 || dash == std::string::npos) {
+    const int viewer_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (viewer_fd < 0) {
         return false;
     }
-    const auto start = range.substr(6, dash - 6);
-    const auto end = range.substr(dash + 1);
-    if (start.empty()) {
-        std::uint64_t length = 0;
-        if (!parse_number(end, length) || length == 0) {
-            return false;
-        }
-        first = size - std::min(size, length);
-        return true;
+    {
+        std::lock_guard<std::mutex> lock(preview.mutex);
+        // 新连接从下一张图开始，避免先显示上次预览遗留的画面。
+        preview.latest.reset();
     }
-    if (!parse_number(start, first) || first >= size) {
-        return false;
-    }
-    if (!end.empty()) {
-        std::uint64_t limit = 0;
-        if (!parse_number(end, limit) || limit < first) {
-            return false;
-        }
-        last = std::min(last, limit);
-    }
+    preview.active.store(true);
+    viewer = std::thread([viewer_fd, &preview] {
+        const Descriptor connection(viewer_fd);
+        serve_stream(connection.fd, preview);
+        preview.active.store(false);
+    });
     return true;
 }
 
-// 回放时浏览器可能只请求某个字节区间。HEAD 只返回与 GET 一致的响应头。
-void serve_recording(int client, const EventRecorder &recorder, const Request &request)
-{
-    constexpr char kPrefix[] = "/recordings/";
-    const Descriptor file(recorder.open_recording(request.path.substr(sizeof(kPrefix) - 1)));
-    struct stat info {};
-    if (file.fd < 0 || fstat(file.fd, &info) < 0 || !S_ISREG(info.st_mode) || info.st_size <= 0) {
-        send_response(client, "404 Not Found");
-        return;
-    }
-
-    const auto size = static_cast<std::uint64_t>(info.st_size);
-    std::uint64_t first = 0;
-    std::uint64_t last = size - 1;
-    std::string content_range;
-    if (!request.range.empty()) {
-        if (!parse_range(request.range, size, first, last)) {
-            const auto header = "HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\n"
-                                "Content-Length: 0\r\nContent-Range: bytes */" +
-                                std::to_string(size) + "\r\n\r\n";
-            send_bytes(client, header.data(), header.size());
-            return;
-        }
-        content_range = "Content-Range: bytes " + std::to_string(first) + "-" +
-                        std::to_string(last) + "/" + std::to_string(size) + "\r\n";
-    }
-    std::uint64_t remaining = last - first + 1;
-    const auto status = content_range.empty() ? "200 OK" : "206 Partial Content";
-    const auto header = std::string("HTTP/1.1 ") + status +
-                        "\r\nConnection: close\r\nContent-Type: video/mp4\r\n"
-                        "Accept-Ranges: bytes\r\nContent-Length: " +
-                        std::to_string(remaining) + "\r\n" + content_range + "\r\n";
-    if (!send_bytes(client, header.data(), header.size()) || request.method == "HEAD") {
-        return;
-    }
-
-    char chunk[65536];
-    for (auto offset = static_cast<off_t>(first); remaining > 0 && !stopping.load();) {
-        const auto count =
-            pread(file.fd, chunk, std::min<std::uint64_t>(remaining, sizeof(chunk)), offset);
-        if (count < 0 && errno == EINTR) {
-            continue;
-        }
-        if (count <= 0 || !send_bytes(client, chunk, count)) {
-            return;
-        }
-        offset += count;
-        remaining -= count;
-    }
-}
-
+#ifdef ENABLE_RECORDING
 // 只列出录像器已经完成封装并发布的文件，供网页刷新列表。
-void serve_recordings(int client, const EventRecorder &recorder)
+void serve_recordings(const http::Connection &client, const EventRecorder &recorder)
 {
     std::string body = "[";
     for (const auto &name : recorder.recordings()) {
@@ -495,9 +343,64 @@ void serve_recordings(int client, const EventRecorder &recorder)
         body += '"' + name + '"';
     }
     body += ']';
-    send_response(client, "200 OK", "application/json", body);
+    client.send_response("200 OK", "application/json", body);
 }
 #endif
+
+/**
+ * @brief 根据请求方法和路径选择相机业务。HTTP 模块负责接收、解析和发送。
+ * @param[in] fd 主循环持有的已连接套接字。
+ * @param[in,out] preview 采集线程与预览线程共用的最新帧。
+ * @param[in,out] viewer 当前预览的发送线程。
+ * @param[in,out] recorder 普通预览模式下为空。
+ */
+void handle_client(int fd, Preview &preview, std::thread &viewer, EventRecorder *recorder)
+{
+    const http::Connection client(fd, stopping);
+    const auto request = client.read_request();
+
+    if (request.method == "GET" && request.path == "/stream.mjpg") {
+        if (!start_viewer(fd, preview, viewer)) {
+            client.send_response("503 Service Unavailable");
+        }
+        return;
+    }
+
+    if (request.method == "GET" && request.path == "/") {
+        const char *page = kPage;
+#ifdef ENABLE_RECORDING
+        if (recorder) {
+            page = kEventsPage;
+        }
+#endif
+        client.send_response("200 OK", "text/html; charset=utf-8", page);
+        return;
+    }
+
+#ifdef ENABLE_RECORDING
+    if (recorder && request.method == "POST" && request.path == "/record") {
+        // 202 表示请求已接收，采集线程在处理后续图像时才会开始录制。
+        client.send_response(recorder->request_manual() ? "202 Accepted" : "409 Conflict");
+        return;
+    }
+    if (recorder && request.method == "GET" && request.path == "/recordings") {
+        serve_recordings(client, *recorder);
+        return;
+    }
+
+    constexpr char kPrefix[] = "/recordings/";
+    const auto prefix_size = sizeof(kPrefix) - 1;
+    if (recorder && (request.method == "GET" || request.method == "HEAD") &&
+        request.path.compare(0, prefix_size, kPrefix) == 0) {
+        const Descriptor file(recorder->open_recording(request.path.substr(prefix_size)));
+        client.send_file(file.fd, request, "video/mp4");
+        return;
+    }
+#else
+    (void)recorder;
+#endif
+    client.send_response("404 Not Found");
+}
 
 } // namespace
 
@@ -530,9 +433,12 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(kPort);
-    if (bind(listener.fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0 ||
-        listen(listener.fd, 4) < 0) {
-        std::perror("Cannot listen on TCP port 8080");
+    if (bind(listener.fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0) {
+        std::perror("bind HTTP listener");
+        return false;
+    }
+    if (listen(listener.fd, 4) < 0) {
+        std::perror("listen HTTP listener");
         return false;
     }
 
@@ -580,63 +486,11 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
             break;
         }
         const timeval timeout{2, 0};
-        if (setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-            setsockopt(client.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
-            std::perror("setsockopt client timeout");
+        if (setsockopt(client.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
+            std::perror("setsockopt send timeout");
             continue;
         }
-        const auto request = read_request(client.fd);
-        if (request.method == "GET" && request.path == "/stream.mjpg") {
-            // 仅允许一个活跃预览。旧线程结束后先 join，再复用 viewer。
-            if (preview.active) {
-                send_response(client.fd, "503 Service Unavailable");
-                continue;
-            }
-            if (viewer.joinable()) {
-                viewer.join();
-            }
-            // 本轮结束会析构 client。为发送线程复制一个描述符，保持同一连接可用。
-            const int viewer_fd = fcntl(client.fd, F_DUPFD_CLOEXEC, 0);
-            if (viewer_fd < 0) {
-                send_response(client.fd, "503 Service Unavailable");
-                continue;
-            }
-            {
-                std::lock_guard<std::mutex> lock(preview.mutex);
-                // 新连接从下一张图开始，避免先显示上次预览遗留的画面。
-                preview.latest.reset();
-            }
-            preview.active.store(true);
-            viewer = std::thread([viewer_fd, &preview] {
-                const Descriptor connection(viewer_fd);
-                serve_stream(connection.fd, preview);
-                preview.active.store(false);
-            });
-        } else if (request.method == "GET" && request.path == "/") {
-            const char *page = kPage;
-#ifdef ENABLE_RECORDING
-            if (recorder) {
-                page = kEventsPage;
-            }
-#endif
-            send_response(client.fd, "200 OK", "text/html; charset=utf-8", page);
-#ifdef ENABLE_RECORDING
-        } else if (recorder && request.method == "POST" && request.path == "/record") {
-            // 202 只表示请求已接收。采集线程在处理后续图像时才会开始录制。
-            if (recorder->request_manual()) {
-                send_response(client.fd, "202 Accepted");
-            } else {
-                send_response(client.fd, "409 Conflict");
-            }
-        } else if (recorder && request.method == "GET" && request.path == "/recordings") {
-            serve_recordings(client.fd, *recorder);
-        } else if (recorder && (request.method == "GET" || request.method == "HEAD") &&
-                   request.path.compare(0, 12, "/recordings/") == 0) {
-            serve_recording(client.fd, *recorder, request);
-#endif
-        } else {
-            send_response(client.fd, "404 Not Found");
-        }
+        handle_client(client.fd, preview, viewer, recorder);
     }
     // 唤醒可能正在等新帧的发送线程。所有线程退出后才销毁预览状态和压缩器。
     stopping.store(true);

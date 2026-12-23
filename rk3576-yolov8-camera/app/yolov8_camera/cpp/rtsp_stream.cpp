@@ -1,11 +1,12 @@
 /**
  * @file
  * @brief 由 GStreamer 采集并发送 RTSP 视频，在编码前通过 overlay_probe 调用检测器。
- * 该路径不经过网页服务的 capture_frames，也不使用 Camera 的 RGB 缓冲区。
+ * 这条路径独立于网页服务的 VideoPipeline，使用 GStreamer 管理的图像缓冲区。
  */
 #include "rtsp_stream.h"
 
 #include "detection.h"
+#include "gst_pipeline_check.h"
 
 #include <glib-unix.h>
 #include <gst/rtsp-server/rtsp-server.h>
@@ -164,23 +165,7 @@ gboolean quit_loop(gpointer data)
 
 bool run_rtsp_stream(const char *device, const std::shared_ptr<Detector> &detector)
 {
-    GError *error = nullptr;
-    if (!gst_init_check(nullptr, nullptr, &error)) {
-        std::fprintf(stderr, "Cannot initialize GStreamer: %s\n",
-                     error ? error->message : "unknown error");
-        g_clear_error(&error);
-        return false;
-    }
-
-    // 启动时先验证管线能否构建。客户端请求媒体时才创建实际使用的管线。
-    GstElement *check = gst_parse_launch(kPipeline, &error);
-    if (check) {
-        gst_object_unref(check);
-    }
-    if (error || !check) {
-        std::fprintf(stderr, "Cannot create RTSP pipeline: %s\n",
-                     error ? error->message : "unknown error");
-        g_clear_error(&error);
+    if (!check_gst_pipeline(kPipeline, "rtsp")) {
         return false;
     }
 

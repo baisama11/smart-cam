@@ -62,6 +62,27 @@ YOLOV8_COLOR_CONVERT=cpu ./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg
 ./yolov8_camera model/yolov8.rknn /dev/video11
 ```
 
+## 录像和 RTSP 如何使用 GStreamer
+
+[main.cpp](cpp/main.cpp) 每次启动选择一种模式。即使编译时同时启用两项功能，当前程序也不会同时录像和推送 RTSP。
+
+| 模式 | 谁提供画面 | 什么时候启动 | 编码后送到哪里 |
+| --- | --- | --- | --- |
+| [事件录像](cpp/event_recorder.cpp) | VideoPipeline 完成检测和画框，经 `appsrc` 送入 RGB 图像 | 持续检测，手动请求或人物事件触发时开始写文件 | H.264 → MP4 封装 → 本地文件 |
+| [RTSP 直播](cpp/rtsp_stream.cpp) | `v4l2src` 采集，检测回调在编码前画框 | 服务先监听，客户端请求媒体时创建播放管线 | H.264 → RTP 打包 → RTSP 客户端 |
+
+两条路径使用同一个 [启动检查函数](cpp/gst_pipeline_check.h)，分别试建各自的管线后释放。检查通过只表明能创建所需组件。相机能否开流、MP4 能否完整播放、客户端能否重连仍要分别验证。
+
+在安装 GStreamer 核心开发库的 WSL 中，从工程根目录运行自测。测试故意触发两次缺少插件的错误，最后应输出 `GStreamer pipeline checks passed`。
+
+```bash
+mkdir -p build
+g++ -std=c++11 -Wall -Wextra -Iapp/yolov8_camera/cpp \
+    app/yolov8_camera/tests/gst_pipeline_check_test.cpp \
+    $(pkg-config --cflags --libs gstreamer-1.0) -o build/gst_pipeline_check_test
+./build/gst_pipeline_check_test
+```
+
 ## 可选的 H.264 RTSP 输出
 
 需要用 VLC 播放时，可从工程根目录用 `ENABLE_RTSP=ON bash build-linux.sh` 构建 RTSP 版本。这一构建需要目标平台的 GStreamer、GStreamer Video 与 RTSP Server 开发库。在 WSL 交叉编译时，通过 `RK3576_SYSROOT` 指定包含这些开发库的 ARM64 sysroot。板上运行需要 `x264enc` 等 GStreamer 插件。

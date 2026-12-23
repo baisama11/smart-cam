@@ -2,7 +2,7 @@
  * @file
  * @brief 加载一次检测模型，根据启动参数选择单帧检测、网页服务或 RTSP。
  *
- * 追踪浏览器画面时，从 main 进入 run_mjpeg_server，再看 capture_frames。
+ * 追踪浏览器画面时，从 main 进入 run_mjpeg_server，再看 VideoPipeline::run。
  * RTSP 由 GStreamer 单独采集，也复用 Detector 的检测和绘制接口。
  */
 #include "camera.h"

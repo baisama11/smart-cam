@@ -4,6 +4,7 @@
  * 从 process_frame 查看触发条件，从 push_frame 查看时间戳，从 finish 查看收尾流程。
  */
 #include "event_recorder.h"
+#include "gst_pipeline_check.h"
 
 #include <gst/app/gstappsrc.h>
 
@@ -67,20 +68,7 @@ EventRecorder::~EventRecorder()
 
 bool EventRecorder::open(const char *directory)
 {
-    GError *error = nullptr;
-    if (!gst_init_check(nullptr, nullptr, &error)) {
-        std::fprintf(stderr, "[recording] %s\n", error ? error->message : "GStreamer init failed");
-        g_clear_error(&error);
-        return false;
-    }
-    // 这里仅试建管线。等到真正开录时，start() 才能用首帧尺寸配置输入格式。
-    auto *check = gst_parse_launch(kPipeline, &error);
-    if (check) {
-        gst_object_unref(check);
-    }
-    if (error || !check) {
-        std::fprintf(stderr, "[recording] %s\n", error ? error->message : "cannot create pipeline");
-        g_clear_error(&error);
+    if (!check_gst_pipeline(kPipeline, "recording")) {
         return false;
     }
 

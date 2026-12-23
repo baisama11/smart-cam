@@ -1,22 +1,20 @@
 /**
  * @file
- * @brief 网页服务与相机采集共用一个 Preview，向浏览器发送带检测框的 MJPEG。
+ * @brief 处理网页与录像请求，向浏览器发送带检测框的 MJPEG。
  *
  * - 主线程 run_mjpeg_server 处理 HTTP 请求，收到预览请求时启动发送线程。
- * - 采集线程 capture_frames 取帧、检测、处理录像，按需调用 publish_preview。
+ * - 采集线程运行 VideoPipeline，按需向 Preview 发布画面。
  * - 发送线程 serve_stream 等待新的 JPEG，在锁外发送，慢连接可以跳过中间帧。
  */
 #include "mjpeg_server.h"
 
 #include "web_pages.h"
 
-#include "camera.h"
-#include "detection.h"
 #include "network/http.h"
 #include "network/tcp.h"
-#include "preview/preview_channel.h"
+#include "preview/preview.h"
+#include "video_pipeline.h"
 #include "unique_fd.h"
-#include "turbojpeg.h"
 #ifdef ENABLE_RECORDING
 #include "event_recorder.h"
 #endif
@@ -27,21 +25,10 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
-#include <functional>
-#include <memory>
 #include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
-
-// 一帧 JPEG 与产生它的分段耗时一起交给发送线程，跳帧时统计仍与画面对应。
-struct PreviewFrame {
-    std::unique_ptr<unsigned char, decltype(&tjFree)> jpeg{nullptr, tjFree};
-    unsigned long jpeg_size = 0;
-    CameraFrameTiming camera;
-    DetectionFrameTiming detector;
-    std::chrono::steady_clock::duration encoding{};
-};
 
 namespace {
 
@@ -53,12 +40,6 @@ constexpr unsigned int kFramesPerReport = 100;
 // 信号处理函数只设置无锁的退出标志，唤醒和回收线程交给主循环。
 static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "signal handler needs a lock-free atomic bool");
 std::atomic<bool> stopping{false};
-
-// active 由服务管理，决定是否生成预览。录像器的工作与观看状态无关。
-struct Preview {
-    std::atomic<bool> active{false};
-    PreviewChannel channel;
-};
 
 struct StreamTiming {
     unsigned int frames = 0;
@@ -73,120 +54,6 @@ struct StreamTiming {
 void stop_server(int)
 {
     stopping.store(true);
-}
-
-/**
- * @brief 将已经画框的 RGB 帧压缩成 JPEG，并替换共享的最新帧。
- * @param[in,out] channel 接收压缩完成的预览帧。
- * @param[in] encoder 采集线程复用的 TurboJPEG 压缩器。
- * @param[in] image 从相机借用的 RGB 图像，本次调用内完成压缩。
- * @param[in] camera_timing 当前帧的等待和转色耗时。
- * @param[in] detection_timing 当前帧的检测和画框耗时。
- */
-void publish_preview(PreviewChannel &channel, void *encoder, const image_buffer_t &image,
-                     const CameraFrameTiming &camera_timing,
-                     const DetectionFrameTiming &detection_timing)
-{
-    unsigned char *jpeg = nullptr;
-    unsigned long size = 0;
-    const auto started = Clock::now();
-    const auto result = tjCompress2(encoder, image.virt_addr, image.width, 0, image.height,
-                                    TJPF_RGB, &jpeg, &size, TJSAMP_420, 80, TJFLAG_FASTDCT);
-    std::unique_ptr<unsigned char, decltype(&tjFree)> pixels(jpeg, tjFree);
-    if (result < 0) {
-        std::fprintf(stderr, "JPEG encoding failed: %s\n", tjGetErrorStr());
-        return;
-    }
-
-    auto frame = std::make_shared<PreviewFrame>();
-    frame->encoding = Clock::now() - started;
-    frame->camera = camera_timing;
-    frame->detector = detection_timing;
-    frame->jpeg = std::move(pixels);
-    frame->jpeg_size = size;
-    channel.publish(std::move(frame));
-}
-
-/**
- * @brief 在独立线程中复用同一次相机取帧和检测，为预览和录像供帧。
- * @param[in] device V4L2 设备路径。
- * @param[in,out] detector RKNN 检测器。
- * @param[in,out] preview 浏览器预览状态。
- * @param[in,out] recorder 可选录像器，启用后无需等待浏览器连接。
- * @param[in] encoder 浏览器预览使用的 JPEG 压缩器。
- */
-void capture_frames(const char *device, Detector &detector, Preview &preview,
-                    EventRecorder *recorder, void *encoder)
-{
-    // [&] 让这个局部函数按引用访问 recorder 和 preview，每次调用都重新判断。
-    // 事件模式无人观看时仍须检测人物，普通预览模式只在有连接时采集。
-    const auto needs_capture = [&] {
-        return !stopping.load() && (recorder || preview.active);
-    };
-
-    unsigned int restarts = 0;
-    unsigned int healthy_frames = 0;
-    while (!stopping.load()) {
-        if (!needs_capture()) {
-            restarts = 0;
-            healthy_frames = 0;
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            continue;
-        }
-
-        // 一次开流对应一个 Camera。离开此作用域会停流并归还资源，再决定是否重开。
-        {
-            Camera camera;
-            if (camera.open(device)) {
-                image_buffer_t image{};
-                CameraFrameTiming frame_timing{};
-                DetectionFrameTiming detection_timing{};
-                while (needs_capture() && camera.read(image, &frame_timing)) {
-                    // 检测返回值表示调用是否成功，person 单独报告本帧是否有人。
-                    bool person = false;
-                    if (!detector.detect_and_draw(image, false, &detection_timing,
-                                                  recorder ? &person : nullptr)) {
-                        break;
-                    }
-#ifdef ENABLE_RECORDING
-                    // 录像器接收画框后的 RGB 图像，按事件或手动请求决定是否写入。
-                    if (recorder) {
-                        recorder->process_frame(image, person);
-                    }
-#endif
-                    // JPEG 仅用于浏览器预览。无人观看时跳过压缩，录像仍可继续。
-                    if (preview.active) {
-                        publish_preview(preview.channel, encoder, image, frame_timing,
-                                        detection_timing);
-                    }
-                    // 连续处理一段正常帧后清零重试计数，避免零星故障累计触发长暂停。
-                    if (++healthy_frames == kFramesPerReport) {
-                        restarts = 0;
-                        healthy_frames = 0;
-                    }
-                }
-            }
-        }
-
-#ifdef ENABLE_RECORDING
-        if (recorder) {
-            recorder->finish();
-        }
-#endif
-        // 预览客户端主动断开且未启用录像时，回到空闲等待，不计为采集故障。
-        if (needs_capture()) {
-            healthy_frames = 0;
-            ++restarts;
-            if (restarts >= 3) {
-                std::fprintf(stderr, "[camera] capture stalled, retrying after a pause\n");
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                restarts = 0;
-            } else {
-                std::fprintf(stderr, "[camera] capture interrupted, reopening (%u/3)\n", restarts);
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
-            }
-        }
-    }
 }
 
 double average_ms(Clock::duration elapsed, unsigned int frames)
@@ -387,8 +254,8 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
         return false;
     }
 
-    std::unique_ptr<void, decltype(&tjDestroy)> encoder(tjInitCompress(), tjDestroy);
-    if (!encoder) {
+    Preview preview;
+    if (!preview.open()) {
         std::fprintf(stderr, "Cannot initialize the JPEG encoder\n");
         return false;
     }
@@ -400,10 +267,9 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
     sigaction(SIGINT, &action, nullptr);
     sigaction(SIGTERM, &action, nullptr);
 
-    // std::ref 让采集线程使用同一个检测器和预览状态。退出前必须先等待线程结束。
-    Preview preview;
-    std::thread capture(capture_frames, device, std::ref(detector), std::ref(preview), recorder,
-                        encoder.get());
+    // 服务负责线程的启停，采集和重试由 VideoPipeline 负责。
+    VideoPipeline pipeline(detector, preview, recorder, stopping);
+    std::thread capture(&VideoPipeline::run, &pipeline, device);
     std::thread viewer;
     std::printf("Open http://<board-ip>:%hu/ in your browser. Press Ctrl+C to stop.\n", kPort);
     std::fflush(stdout);

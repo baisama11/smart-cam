@@ -12,6 +12,19 @@
 
 程序请求 ISP 的 1280×720 NV12 输出，以驱动实际返回的分辨率为准。节点编号变化时，用 `v4l2-ctl --list-devices` 查找 `rkisp_mainpath` 对应的设备。
 
+## 谁决定何时采集
+
+[网页服务](cpp/mjpeg_server.cpp) 管理连接和线程，在观看连接建立或结束时更新 `preview.active`。[VideoPipeline](cpp/video_pipeline.cpp) 读取这个状态和录像器配置，决定何时打开或释放相机。服务退出时两种模式都会停止。
+
+| 使用场景 | 取帧和检测 | 生成预览 JPEG | 录像 |
+| --- | --- | --- | --- |
+| 普通预览，没人观看 | 暂停 | 否 | 关闭 |
+| 普通预览，有人观看 | 继续 | 是 | 关闭 |
+| 事件模式，没人观看 | 继续 | 否 | 按需录制 |
+| 事件模式，有人观看 | 继续 | 是 | 按需录制 |
+
+从 `VideoPipeline::run()` 看整体流程。每次开流由 `capture_stream()` 创建一个 Camera，检测一次后把同一张 RGB 图像按需交给 [录像器](cpp/event_recorder.cpp) 和 [预览编码器](cpp/preview/preview.cpp)。读帧或检测失败时先释放相机、结束当前录像，仍有采集需求才重试。预览断开以服务检测到连接结束为准。
+
 ## 预览帧如何从采集线程交给发送线程
 
 [PreviewChannel](cpp/preview/preview_channel.h) 只保留最新的一帧。采集线程压缩好 JPEG 后调用 `publish()`，发送线程通过 `wait_next()` 拿到一份只读引用，在通道锁外发送。发送第 41 帧期间若陆续发布 42 和 43，当前发送不受影响，下次取到 43。

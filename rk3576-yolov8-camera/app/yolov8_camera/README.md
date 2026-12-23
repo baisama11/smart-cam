@@ -12,6 +12,22 @@
 
 程序请求 ISP 的 1280×720 NV12 输出，以驱动实际返回的分辨率为准。节点编号变化时，用 `v4l2-ctl --list-devices` 查找 `rkisp_mainpath` 对应的设备。
 
+## 预览帧如何从采集线程交给发送线程
+
+[PreviewChannel](cpp/preview/preview_channel.h) 只保留最新的一帧。采集线程压缩好 JPEG 后调用 `publish()`，发送线程通过 `wait_next()` 拿到一份只读引用，在通道锁外发送。发送第 41 帧期间若陆续发布 42 和 43，当前发送不受影响，下次取到 43。
+
+新连接在启动发送线程前调用 `reset()` 清除上次缓存。网页断开只结束这次观看，事件模式继续为录像器供帧。整个服务关闭时主线程才调用 `stop()` 唤醒等待者，然后回收线程。
+
+在工程根目录用帧号验证跳帧、超时、重连和退出，无需开发板或第三方图像库。
+
+```bash
+mkdir -p build
+g++ -std=c++11 -Wall -Wextra -pthread -Iapp/yolov8_camera/cpp \
+    app/yolov8_camera/tests/preview_channel_test.cpp \
+    app/yolov8_camera/cpp/preview/preview_channel.cpp -o build/preview_channel_test
+./build/preview_channel_test
+```
+
 ## 对比 CPU 和 RGA 转色
 
 普通运行时会尝试用 RGA 将 NV12 转成 RGB。板端终端出现 `[camera] NV12 -> RGB: RGA`，表示硬件已成功转换一帧。如果硬件路径不可用，程序会说明原因并继续用 CPU 转色。

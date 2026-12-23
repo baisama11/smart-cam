@@ -26,6 +26,7 @@ add_executable(yolov8_camera
     camera.cpp
     detection.cpp
     mjpeg_server.cpp
+    preview/preview_channel.cpp
     network/http.cpp
     network/tcp.cpp
     postprocess.cc

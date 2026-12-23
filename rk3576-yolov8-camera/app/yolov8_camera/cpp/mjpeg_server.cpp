@@ -14,6 +14,7 @@
 #include "detection.h"
 #include "network/http.h"
 #include "network/tcp.h"
+#include "preview/preview_channel.h"
 #include "unique_fd.h"
 #include "turbojpeg.h"
 #ifdef ENABLE_RECORDING
@@ -24,16 +25,23 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
+
+// 一帧 JPEG 与产生它的分段耗时一起交给发送线程，跳帧时统计仍与画面对应。
+struct PreviewFrame {
+    std::unique_ptr<unsigned char, decltype(&tjFree)> jpeg{nullptr, tjFree};
+    unsigned long jpeg_size = 0;
+    CameraFrameTiming camera;
+    DetectionFrameTiming detector;
+    std::chrono::steady_clock::duration encoding{};
+};
 
 namespace {
 
@@ -46,22 +54,10 @@ constexpr unsigned int kFramesPerReport = 100;
 static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "signal handler needs a lock-free atomic bool");
 std::atomic<bool> stopping{false};
 
-// 一帧 JPEG 与产生它的分段耗时一起交给发送线程，跳帧时统计仍与画面对应。
-struct PreviewFrame {
-    std::unique_ptr<unsigned char, decltype(&tjFree)> jpeg{nullptr, tjFree};
-    unsigned long jpeg_size = 0;
-    CameraFrameTiming camera;
-    DetectionFrameTiming detector;
-    Clock::duration encoding{};
-};
-
-// active 表示有预览连接。mutex 保护 latest 的读写，available 用来等待新帧。
-// latest 只保留最近发布的 JPEG，避免网络变慢时积压旧画面。
+// active 由服务管理，决定是否生成预览。录像器的工作与观看状态无关。
 struct Preview {
     std::atomic<bool> active{false};
-    std::mutex mutex;
-    std::condition_variable available;
-    std::shared_ptr<const PreviewFrame> latest;
+    PreviewChannel channel;
 };
 
 struct StreamTiming {
@@ -81,13 +77,13 @@ void stop_server(int)
 
 /**
  * @brief 将已经画框的 RGB 帧压缩成 JPEG，并替换共享的最新帧。
- * @param[in,out] preview 采集和发送线程共享的预览状态。
+ * @param[in,out] channel 接收压缩完成的预览帧。
  * @param[in] encoder 采集线程复用的 TurboJPEG 压缩器。
  * @param[in] image 从相机借用的 RGB 图像，本次调用内完成压缩。
  * @param[in] camera_timing 当前帧的等待和转色耗时。
  * @param[in] detection_timing 当前帧的检测和画框耗时。
  */
-void publish_preview(Preview &preview, void *encoder, const image_buffer_t &image,
+void publish_preview(PreviewChannel &channel, void *encoder, const image_buffer_t &image,
                      const CameraFrameTiming &camera_timing,
                      const DetectionFrameTiming &detection_timing)
 {
@@ -108,12 +104,7 @@ void publish_preview(Preview &preview, void *encoder, const image_buffer_t &imag
     frame->detector = detection_timing;
     frame->jpeg = std::move(pixels);
     frame->jpeg_size = size;
-    // 压缩完成后只在锁内替换指针。发送中的旧帧由发送线程继续持有。
-    {
-        std::lock_guard<std::mutex> lock(preview.mutex);
-        preview.latest = std::move(frame);
-    }
-    preview.available.notify_one();
+    channel.publish(std::move(frame));
 }
 
 /**
@@ -165,7 +156,8 @@ void capture_frames(const char *device, Detector &detector, Preview &preview,
 #endif
                     // JPEG 仅用于浏览器预览。无人观看时跳过压缩，录像仍可继续。
                     if (preview.active) {
-                        publish_preview(preview, encoder, image, frame_timing, detection_timing);
+                        publish_preview(preview.channel, encoder, image, frame_timing,
+                                        detection_timing);
                     }
                     // 连续处理一段正常帧后清零重试计数，避免零星故障累计触发长暂停。
                     if (++healthy_frames == kFramesPerReport) {
@@ -231,33 +223,19 @@ void report_frame(const PreviewFrame &frame, Clock::time_point sent_at, Clock::d
 /**
  * @brief 在同一个 HTTP 响应中逐帧发送 JPEG，连接断开、等待超时或服务停止时退出。
  * @param[in] fd 发送线程持有的客户端套接字。
- * @param[in,out] preview 共享预览状态，采集线程通过 available 通知新帧。
+ * @param[in,out] channel 交付最新预览帧，发送线程保留上一次取到的帧。
  */
-void serve_stream(int fd, Preview &preview)
+void serve_stream(int fd, PreviewChannel &channel)
 {
     const http::Connection client(fd, stopping);
     constexpr char kHeader[] = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\n"
                                "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n";
-    std::shared_ptr<const PreviewFrame> frame;
+    PreviewChannel::Frame frame;
     StreamTiming total{};
     auto window_started = Clock::now();
     bool sent_header = false;
-    while (!stopping.load()) {
-        {
-            std::unique_lock<std::mutex> lock(preview.mutex);
-            // 没有新帧时释放锁并等待。醒来后重新持锁检查，避免重复发送同一帧。
-            if (!preview.available.wait_for(lock, std::chrono::seconds(12), [&] {
-                    return stopping.load() || (preview.latest && frame != preview.latest);
-                })) {
-                break;
-            }
-            if (stopping.load()) {
-                return;
-            }
-            // 只复制 shared_ptr。即使 latest 被替换，下面发送用的 JPEG 也仍然有效。
-            frame = preview.latest;
-        }
-        // 网络发送可能阻塞，必须在释放预览锁后进行。
+    while (!stopping.load() && channel.wait_next(frame, std::chrono::seconds(12))) {
+        // 取帧后通道已解锁。网络慢时，采集线程仍可发布新帧。
         if (!sent_header) {
             if (!client.send_bytes(kHeader, sizeof(kHeader) - 1)) {
                 return;
@@ -279,7 +257,7 @@ void serve_stream(int fd, Preview &preview)
         const auto sent_at = Clock::now();
         report_frame(*frame, sent_at, sent_at - started, total, window_started);
     }
-    if (!sent_header) {
+    if (!sent_header && !stopping.load()) {
         client.send_response("503 Service Unavailable");
     }
 }
@@ -295,18 +273,14 @@ void start_viewer(UniqueFd socket, Preview &preview, std::thread &viewer)
     if (viewer.joinable()) {
         viewer.join();
     }
-    {
-        std::lock_guard<std::mutex> lock(preview.mutex);
-        // 新连接从下一张图开始，避免先显示上次预览遗留的画面。
-        preview.latest.reset();
-    }
-
+    // 上个发送线程已退出，新连接从下一次发布开始。
+    preview.channel.reset();
     preview.active.store(true);
     try {
         // C++11 的 std::thread 按值接收移动参数，线程退出时自动关闭连接。
         viewer = std::thread(
             [&preview](UniqueFd connection) {
-                serve_stream(connection.get(), preview);
+                serve_stream(connection.get(), preview.channel);
                 preview.active.store(false);
             },
             std::move(socket));
@@ -446,7 +420,7 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
 
     // 唤醒可能正在等新帧的发送线程。所有线程退出后才销毁预览状态和压缩器。
     stopping.store(true);
-    preview.available.notify_all();
+    preview.channel.stop();
     capture.join();
     if (viewer.joinable()) {
         viewer.join();

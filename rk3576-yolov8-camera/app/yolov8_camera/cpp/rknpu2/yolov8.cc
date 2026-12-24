@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 
 #include "yolov8.h"
 #include "common.h"
@@ -41,7 +42,7 @@ int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx)
 {
     int ret;
     int model_len = 0;
-    char *model;
+    char *model = NULL;
     rknn_context ctx = 0;
 
     // RKNN 初始化完成后即可释放从磁盘读取的模型字节。
@@ -63,23 +64,27 @@ int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx)
     ret = rknn_query(ctx, RKNN_QUERY_IN_OUT_NUM, &io_num, sizeof(io_num));
     if (ret != RKNN_SUCC) {
         printf("rknn_query fail! ret=%d\n", ret);
+        rknn_destroy(ctx);
         return -1;
     }
     printf("model input num: %d, output num: %d\n", io_num.n_input, io_num.n_output);
 
+    if (io_num.n_input != 1 || io_num.n_output == 0) {
+        printf("Expected one image input and at least one YOLOv8 output\n");
+        rknn_destroy(ctx);
+        return -1;
+    }
+
     // 输入属性决定预处理的目标尺寸。
     printf("input tensors:\n");
-    rknn_tensor_attr input_attrs[io_num.n_input];
-    memset(input_attrs, 0, sizeof(input_attrs));
-    for (int i = 0; i < io_num.n_input; i++) {
-        input_attrs[i].index = i;
-        ret = rknn_query(ctx, RKNN_QUERY_INPUT_ATTR, &(input_attrs[i]), sizeof(rknn_tensor_attr));
-        if (ret != RKNN_SUCC) {
-            printf("rknn_query fail! ret=%d\n", ret);
-            return -1;
-        }
-        dump_tensor_attr(&(input_attrs[i]));
+    rknn_tensor_attr input_attr{};
+    ret = rknn_query(ctx, RKNN_QUERY_INPUT_ATTR, &input_attr, sizeof(input_attr));
+    if (ret != RKNN_SUCC) {
+        printf("rknn_query fail! ret=%d\n", ret);
+        rknn_destroy(ctx);
+        return -1;
     }
+    dump_tensor_attr(&input_attr);
 
     // 后处理需要输出张量的形状、量化零点和缩放系数。
     printf("output tensors:\n");
@@ -90,6 +95,7 @@ int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx)
         ret = rknn_query(ctx, RKNN_QUERY_OUTPUT_ATTR, &(output_attrs[i]), sizeof(rknn_tensor_attr));
         if (ret != RKNN_SUCC) {
             printf("rknn_query fail! ret=%d\n", ret);
+            rknn_destroy(ctx);
             return -1;
         }
         dump_tensor_attr(&(output_attrs[i]));
@@ -107,22 +113,42 @@ int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx)
     }
 
     app_ctx->io_num = io_num;
-    app_ctx->input_attrs = (rknn_tensor_attr *)malloc(io_num.n_input * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->input_attrs, input_attrs, io_num.n_input * sizeof(rknn_tensor_attr));
-    app_ctx->output_attrs = (rknn_tensor_attr *)malloc(io_num.n_output * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->output_attrs, output_attrs, io_num.n_output * sizeof(rknn_tensor_attr));
-
-    if (input_attrs[0].fmt == RKNN_TENSOR_NCHW) {
+    if (input_attr.n_dims != 4 || input_attr.dims[0] != 1 ||
+        (input_attr.fmt != RKNN_TENSOR_NCHW && input_attr.fmt != RKNN_TENSOR_NHWC)) {
+        printf("Expected a single NCHW or NHWC image\n");
+        release_yolov8_model(app_ctx);
+        return -1;
+    }
+    if (input_attr.fmt == RKNN_TENSOR_NCHW) {
         printf("model is NCHW input fmt\n");
-        app_ctx->model_channel = input_attrs[0].dims[1];
-        app_ctx->model_height = input_attrs[0].dims[2];
-        app_ctx->model_width = input_attrs[0].dims[3];
+        app_ctx->model_channel = input_attr.dims[1];
+        app_ctx->model_height = input_attr.dims[2];
+        app_ctx->model_width = input_attr.dims[3];
     } else {
         printf("model is NHWC input fmt\n");
-        app_ctx->model_height = input_attrs[0].dims[1];
-        app_ctx->model_width = input_attrs[0].dims[2];
-        app_ctx->model_channel = input_attrs[0].dims[3];
+        app_ctx->model_height = input_attr.dims[1];
+        app_ctx->model_width = input_attr.dims[2];
+        app_ctx->model_channel = input_attr.dims[3];
     }
+    // letterbox 输出紧密排列的 RGB888。image_buffer_t::size 是 int，先检查再相乘。
+    if (app_ctx->model_channel != 3 || app_ctx->model_width <= 0 || app_ctx->model_height <= 0 ||
+        app_ctx->model_width > INT_MAX / 3 / app_ctx->model_height) {
+        printf("Invalid YOLOv8 input, expected a single RGB image\n");
+        release_yolov8_model(app_ctx);
+        return -1;
+    }
+    app_ctx->model_input_bytes = app_ctx->model_width * app_ctx->model_height * 3;
+
+    app_ctx->input_attrs = (rknn_tensor_attr *)malloc(sizeof(input_attr));
+    app_ctx->output_attrs = (rknn_tensor_attr *)malloc(sizeof(output_attrs));
+    if (!app_ctx->input_attrs || !app_ctx->output_attrs) {
+        printf("Cannot allocate YOLOv8 tensor attributes\n");
+        release_yolov8_model(app_ctx);
+        return -1;
+    }
+    *app_ctx->input_attrs = input_attr;
+    memcpy(app_ctx->output_attrs, output_attrs, sizeof(output_attrs));
+
     printf("model input height=%d, width=%d, channel=%d\n", app_ctx->model_height,
            app_ctx->model_width, app_ctx->model_channel);
 
@@ -147,53 +173,48 @@ int release_yolov8_model(rknn_app_context_t *app_ctx)
 }
 
 int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
+                           unsigned char *input_buffer, size_t input_capacity,
                            object_detect_result_list *od_results)
 {
-    int ret;
-    image_buffer_t dst_img;
-    letterbox_t letter_box;
-    rknn_input inputs[app_ctx->io_num.n_input];
-    rknn_output outputs[app_ctx->io_num.n_output];
-    const float nms_threshold = NMS_THRESH;      // 默认的NMS阈值
-    const float box_conf_threshold = BOX_THRESH; // 默认的置信度阈值
-    int bg_color = 114;
-
-    if ((!app_ctx) || !(img) || (!od_results)) {
+    if (!app_ctx || !img || !od_results || !input_buffer || !app_ctx->rknn_ctx ||
+        app_ctx->io_num.n_input != 1 || app_ctx->io_num.n_output == 0) {
+        return -1;
+    }
+    if (app_ctx->model_input_bytes <= 0 ||
+        input_capacity < static_cast<size_t>(app_ctx->model_input_bytes)) {
+        printf("YOLOv8 input buffer too small (%zu bytes, need %d)\n", input_capacity,
+               app_ctx->model_input_bytes);
         return -1;
     }
 
-    memset(od_results, 0x00, sizeof(*od_results));
-    memset(&letter_box, 0, sizeof(letterbox_t));
-    memset(&dst_img, 0, sizeof(image_buffer_t));
-    memset(inputs, 0, sizeof(inputs));
-    memset(outputs, 0, sizeof(outputs));
-
-    // 为本帧准备模型输入缓冲区，原始 RGB 图仍供后续画框使用。
+    memset(od_results, 0, sizeof(*od_results));
+    letterbox_t letter_box{};
+    // 只在栈上创建图像描述符。像素始终归 Detector，任何返回路径都不能 free。
+    image_buffer_t dst_img{};
     dst_img.width = app_ctx->model_width;
     dst_img.height = app_ctx->model_height;
     dst_img.format = IMAGE_FORMAT_RGB888;
-    dst_img.size = get_image_size(&dst_img);
-    dst_img.virt_addr = (unsigned char *)malloc(dst_img.size);
-    if (dst_img.virt_addr == NULL) {
-        printf("malloc buffer size:%d fail!\n", dst_img.size);
-        return -1;
-    }
+    dst_img.size = app_ctx->model_input_bytes;
+    dst_img.virt_addr = input_buffer;
+    dst_img.fd = -1;
 
     // 等比缩放后补边，保存缩放比例和偏移，解码时再映射回原图。
-    ret = convert_image_with_letterbox(img, &dst_img, &letter_box, bg_color);
+    const int bg_color = 114;
+    int ret = convert_image_with_letterbox(img, &dst_img, &letter_box, bg_color);
     if (ret < 0) {
         printf("convert_image_with_letterbox fail! ret=%d\n", ret);
         return -1;
     }
 
     // 以 NHWC 排列的 RGB 字节提交输入，模型内部布局由 RKNN 处理。
-    inputs[0].index = 0;
-    inputs[0].type = RKNN_TENSOR_UINT8;
-    inputs[0].fmt = RKNN_TENSOR_NHWC;
-    inputs[0].size = app_ctx->model_width * app_ctx->model_height * app_ctx->model_channel;
-    inputs[0].buf = dst_img.virt_addr;
+    rknn_input input{};
+    input.index = 0;
+    input.type = RKNN_TENSOR_UINT8;
+    input.fmt = RKNN_TENSOR_NHWC;
+    input.size = dst_img.size;
+    input.buf = dst_img.virt_addr;
 
-    ret = rknn_inputs_set(app_ctx->rknn_ctx, app_ctx->io_num.n_input, inputs);
+    ret = rknn_inputs_set(app_ctx->rknn_ctx, 1, &input);
     if (ret < 0) {
         printf("rknn_input_set fail! ret=%d\n", ret);
         return -1;
@@ -207,6 +228,7 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
     }
 
     // 量化分支直接解码整数张量，其他情况由 RKNN 转为浮点。
+    rknn_output outputs[app_ctx->io_num.n_output];
     memset(outputs, 0, sizeof(outputs));
     for (int i = 0; i < app_ctx->io_num.n_output; i++) {
         outputs[i].index = i;
@@ -215,19 +237,14 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
     ret = rknn_outputs_get(app_ctx->rknn_ctx, app_ctx->io_num.n_output, outputs, NULL);
     if (ret < 0) {
         printf("rknn_outputs_get fail! ret=%d\n", ret);
-        goto out;
+        return ret;
     }
 
     // 输出仍由 RKNN 持有，在释放前将检测结果写入调用方的 od_results。
-    post_process(app_ctx, outputs, &letter_box, box_conf_threshold, nms_threshold, od_results);
+    post_process(app_ctx, outputs, &letter_box, BOX_THRESH, NMS_THRESH, od_results);
 
     // 成功获取的输出须与 rknn_outputs_release 配对。
     rknn_outputs_release(app_ctx->rknn_ctx, app_ctx->io_num.n_output, outputs);
-
-out:
-    if (dst_img.virt_addr != NULL) {
-        free(dst_img.virt_addr);
-    }
 
     return ret;
 }

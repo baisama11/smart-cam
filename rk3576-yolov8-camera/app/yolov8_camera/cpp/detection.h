@@ -3,7 +3,9 @@
 #include "yolov8.h"
 
 #include <chrono>
+#include <cstdint>
 #include <mutex>
+#include <vector>
 
 /** @brief 分开计量检测和画框。检测耗时包含等锁、预处理、推理和后处理。 */
 struct DetectionFrameTiming {
@@ -11,15 +13,15 @@ struct DetectionFrameTiming {
     std::chrono::steady_clock::duration drawing{};
 };
 
-/** @brief 在启动时加载一次 YOLOv8 模型，逐帧复用 RKNN 上下文进行检测。 */
+/** @brief 在启动时加载 YOLOv8 模型，逐帧复用 RKNN 上下文和模型输入缓冲区。 */
 class Detector {
 public:
     ~Detector();
 
     /**
-     * @brief 从当前工作目录加载 COCO 标签，初始化模型。
+     * @brief 启动时加载 COCO 标签和模型，按输入尺寸分配一帧 RGB 空间。
      * @param[in] model_path RKNN 模型文件路径。
-     * @return 后处理和模型初始化均报告成功时返回 true。
+     * @return 标签、模型和输入缓冲区均就绪时返回 true。
      */
     bool open(const char *model_path);
 
@@ -37,5 +39,7 @@ public:
 
 private:
     rknn_app_context_t context_{};
+    // 同一把锁保护模型上下文和输入像素，画框只使用本次调用的检测结果。
     std::mutex inference_mutex_;
+    std::vector<std::uint8_t> input_buffer_;
 };

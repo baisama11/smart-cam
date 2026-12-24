@@ -8,6 +8,7 @@
 #include "image_drawing.h"
 
 #include <cstdio>
+#include <new>
 
 // 释放 RKNN 模型上下文和后处理用的类别表。
 Detector::~Detector()
@@ -26,6 +27,15 @@ bool Detector::open(const char *model_path)
         std::fprintf(stderr, "Cannot initialize YOLOv8 model: %s\n", model_path);
         return false;
     }
+    // 只在启动时分配。推理期间不再改变 vector 的大小，析构时自动释放。
+    try {
+        input_buffer_.resize(context_.model_input_bytes);
+    } catch (const std::bad_alloc &) {
+        std::fprintf(stderr, "Cannot allocate %d bytes for YOLOv8 input\n",
+                     context_.model_input_bytes);
+        release_yolov8_model(&context_);
+        return false;
+    }
     return true;
 }
 
@@ -37,10 +47,10 @@ bool Detector::detect_and_draw(image_buffer_t &image, bool report_objects,
     object_detect_result_list detections{};
     const auto detection_started = timing ? Clock::now() : Clock::time_point{};
     {
-        // 多个 RTSP 回调可能共用同一个 RKNN 上下文。仅在调用推理接口期间持锁，
-        // 后续绘制只用本次的检测结果和当前帧，让其他线程可以开始推理。
+        // 从 letterbox 写入到同步推理返回都持锁，避免另一帧覆盖正在使用的像素。
         std::lock_guard<std::mutex> lock(inference_mutex_);
-        if (inference_yolov8_model(&context_, &image, &detections) != 0) {
+        if (inference_yolov8_model(&context_, &image, input_buffer_.data(), input_buffer_.size(),
+                                   &detections) != 0) {
             std::fprintf(stderr, "YOLOv8 inference failed\n");
             return false;
         }

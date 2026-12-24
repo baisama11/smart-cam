@@ -63,6 +63,26 @@ YOLOV8_COLOR_CONVERT=cpu ./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg
 ./yolov8_camera model/yolov8.rknn /dev/video11
 ```
 
+## 验证模型输入复用
+
+1. 在同一块板上用相同模型和 `bus.jpg` 对比改动前后的目标类别、数量、位置与输出图。先另存旧的 `out.png`，下次运行会覆盖它。
+2. 运行 `./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg --rtsp`。先开网页，再接入 VLC。重启进程后交换顺序。两次都要检查首帧、画框和双路持续更新，全部断开后在同一进程内重连，参考[板端验收](#板端验收)。
+3. 需要测耗时时，保持分辨率、场景、构建选项和客户端数一致。跳过预热组，记录同样数量的 `[perf]` 统计，分别比较 `detect` 和 FPS。记录运行时长和异常，短时间运行正常不能排除偶发崩溃。
+
+可选检查需带调试符号的程序和 GDB。停止其他相机进程，从部署目录执行 `gdb --args ./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg`。在 GDB 中执行 `break inference_yolov8_model` 和 `run`，再打开网页触发采集。首次命中后依次执行以下命令，`continue` 后等下一帧再次命中。
+
+```gdb
+set $first = input_buffer
+print input_capacity
+continue
+print input_buffer == $first
+print input_capacity
+disable
+continue
+```
+
+当前 640×640 RGB 模型两次应显示 `1228800`，地址比较为真。结合[源码](cpp/detection.cpp)确认仅在启动时调整容器大小，单看地址相同也可能是分配器复用了地址。断点会暂停采集，不用这次运行测性能。
+
 ## 录像和 RTSP 如何使用 GStreamer
 
 [main.cpp](cpp/main.cpp) 中，`--mjpeg` 和 `--events` 二选一，两者都可以追加 `--rtsp`。单独使用 `--rtsp` 时保留原来的独立采集入口。

@@ -1,0 +1,6 @@
+# 默认由仓库维护者审阅。有模块负责人后，在下面按路径补充更具体的规则。
+# GitHub 采用最后一个匹配的规则。强制负责人审批前，确保 PR 作者之外还有可批准的维护者。
+* @baisama11
+
+# 例：
+# rk3576-yolov8-camera/app/yolov8_camera/cpp/network/ @another-maintainer

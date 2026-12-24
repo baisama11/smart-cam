@@ -5,6 +5,7 @@
  */
 #include "event_recorder.h"
 #include "gst_pipeline_check.h"
+#include "gst_rgb_frame.h"
 
 #include <gst/app/gstappsrc.h>
 
@@ -206,23 +207,10 @@ bool EventRecorder::push_frame(const image_buffer_t &image, Clock::time_point no
         std::fprintf(stderr, "[recording] encoder queue is full\n");
         return false;
     }
-    auto *buffer = gst_buffer_new_allocate(nullptr, video_info_.size, nullptr);
-    GstMapInfo map{};
-    if (!buffer || !gst_buffer_map(buffer, &map, GST_MAP_WRITE)) {
-        if (buffer) {
-            gst_buffer_unref(buffer);
-        }
+    auto *buffer = copy_rgb_frame(image, video_info_);
+    if (!buffer) {
         return false;
     }
-
-    // 输入每行只有有效像素，GStreamer 的每行还可能包含对齐填充。
-    const auto row_bytes = static_cast<std::size_t>(image.width) * 3;
-    const auto stride = static_cast<std::size_t>(video_info_.stride[0]);
-    for (int row = 0; row < image.height; ++row) {
-        std::memcpy(map.data + row * stride, image.virt_addr + row * row_bytes, row_bytes);
-        std::memset(map.data + row * stride + row_bytes, 0, stride - row_bytes);
-    }
-    gst_buffer_unmap(buffer, &map);
 
     // PTS 表示相对本片段起点的显示时间，保留实际帧间隔。
     const auto pts = std::chrono::duration_cast<std::chrono::nanoseconds>(now - started_).count();

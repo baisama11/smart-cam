@@ -6,10 +6,10 @@
 #include "rtsp_stream.h"
 
 #include "detection.h"
+#include "rtsp_server.h"
 #include "gst_pipeline_check.h"
 
 #include <glib-unix.h>
-#include <gst/rtsp-server/rtsp-server.h>
 #include <gst/video/video.h>
 
 #include <csignal>
@@ -29,7 +29,7 @@ constexpr char kPipeline[] =
     "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
     "videoconvert ! video/x-raw,format=RGB ! identity name=overlay ! "
     "videoconvert ! video/x-raw,format=I420 ! "
-    "x264enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=30 ! "
+    "x264enc name=encoder tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=30 ! "
     "rtph264pay name=pay0 pt=96 config-interval=-1 )";
 
 // 媒体工厂创建管线时读取此配置，回调解绑时由销毁函数释放。
@@ -169,48 +169,25 @@ bool run_rtsp_stream(const char *device, const std::shared_ptr<Detector> &detect
         return false;
     }
 
-    GstRTSPServer *server = gst_rtsp_server_new();
-    gst_rtsp_server_set_service(server, "8554");
     GstRTSPMediaFactory *factory = gst_rtsp_media_factory_new();
     gst_rtsp_media_factory_set_launch(factory, kPipeline);
-    // 共享同一路媒体，避免每个客户端都尝试单独打开摄像头。
-    gst_rtsp_media_factory_set_shared(factory, TRUE);
-    gst_rtsp_media_factory_set_protocols(factory, GST_RTSP_LOWER_TRANS_TCP);
     g_signal_connect_data(
         factory, "media-configure", G_CALLBACK(configure_media), new StreamConfig{device, detector},
         [](gpointer data, GClosure *) { delete static_cast<StreamConfig *>(data); },
         static_cast<GConnectFlags>(0));
 
-    GstRTSPMountPoints *mounts = gst_rtsp_server_get_mount_points(server);
-    gst_rtsp_mount_points_add_factory(mounts, "/camera", factory);
-    g_object_unref(mounts);
-
-    const guint server_source = gst_rtsp_server_attach(server, nullptr);
-    if (server_source == 0) {
-        std::fprintf(stderr, "Cannot listen on TCP port 8554\n");
-        g_object_unref(server);
+    RtspServer server;
+    if (!server.listen(factory)) {
         return false;
     }
 
     GMainLoop *loop = g_main_loop_new(nullptr, FALSE);
     const guint sigint_source = g_unix_signal_add(SIGINT, quit_loop, loop);
     const guint sigterm_source = g_unix_signal_add(SIGTERM, quit_loop, loop);
-    std::printf("Open rtsp://<board-ip>:8554/camera in VLC. Press Ctrl+C to stop.\n");
-    std::fflush(stdout);
     g_main_loop_run(loop);
 
-    // 先停止接收新连接，再关闭现有客户端并释放遍历时取得的引用。
-    g_source_remove(server_source);
     g_source_remove(sigint_source);
     g_source_remove(sigterm_source);
-    GList *clients = gst_rtsp_server_client_filter(
-        server, [](GstRTSPServer *, GstRTSPClient *, gpointer) { return GST_RTSP_FILTER_REF; },
-        nullptr);
-    for (GList *entry = clients; entry; entry = entry->next) {
-        gst_rtsp_client_close(GST_RTSP_CLIENT(entry->data));
-    }
-    g_list_free_full(clients, g_object_unref);
     g_main_loop_unref(loop);
-    g_object_unref(server);
     return true;
 }

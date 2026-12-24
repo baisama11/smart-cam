@@ -2,6 +2,7 @@
 
 #include "camera.h"
 #include "detection.h"
+#include "live_output.h"
 #include "preview/preview.h"
 #ifdef ENABLE_RECORDING
 #include "event_recorder.h"
@@ -19,15 +20,16 @@ constexpr unsigned int kRetriesBeforePause = 3;
 } // namespace
 
 VideoPipeline::VideoPipeline(Detector &detector, Preview &preview, EventRecorder *recorder,
-                             const std::atomic<bool> &stopping)
-    : detector_(detector), preview_(preview), recorder_(recorder), stopping_(stopping)
+                             const std::atomic<bool> &stopping, LiveOutput *live)
+    : detector_(detector), preview_(preview), recorder_(recorder), stopping_(stopping), live_(live)
 {
 }
 
 // 事件模式即使还没开始写文件，也需要持续检测是否有人入镜。
 bool VideoPipeline::needs_capture() const
 {
-    return !stopping_.load() && (recorder_ != nullptr || preview_.active.load());
+    return !stopping_.load() &&
+           (recorder_ != nullptr || preview_.active.load() || (live_ && live_->needs_frames()));
 }
 
 void VideoPipeline::run(const char *device)
@@ -45,7 +47,7 @@ void VideoPipeline::run(const char *device)
             recorder_->finish();
         }
 #endif
-        // 普通预览断开或服务停止时无需重开设备。
+        // 所有输出都不再需要画面或服务停止时，无需重开设备。
         if (needs_capture()) {
             wait_before_retry();
         }
@@ -72,7 +74,7 @@ void VideoPipeline::capture_stream(const char *device)
             return;
         }
 
-        // 两条输出共用本帧的检测结果。下次 read 会复用相机的 RGB 内存。
+        // 各路输出共用本帧的检测结果。下次 read 会复用相机的 RGB 内存。
 #ifdef ENABLE_RECORDING
         if (recorder_) {
             recorder_->process_frame(image, person);
@@ -80,6 +82,11 @@ void VideoPipeline::capture_stream(const char *device)
 #endif
         if (preview_.active.load()) {
             preview_.publish(image, camera_timing, detection_timing);
+        }
+
+        if (live_ && live_->needs_frames()) {
+            // 查询后播放器仍可能断开。只丢弃这次直播输出，不能中断录像或重开相机。
+            (void)live_->publish(image);
         }
 
         // 连续处理一段正常帧后清零，避免把零星故障累计成连续失败。

@@ -54,9 +54,19 @@ if (ENABLE_RTSP)
     pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET
         gstreamer-1.0>=1.10 gstreamer-video-1.0 gstreamer-rtsp-server-1.0
     )
-    target_sources(yolov8_camera PRIVATE rtsp_stream.cpp)
+    target_sources(yolov8_camera PRIVATE rtsp_stream.cpp rtsp_server.cpp)
     target_compile_definitions(yolov8_camera PRIVATE ENABLE_RTSP)
     target_link_libraries(yolov8_camera PRIVATE PkgConfig::GSTREAMER)
+
+    # 共享模式用 appsrc 的有界丢帧队列。老版本仍可运行独立的 --rtsp。
+    pkg_check_modules(GSTREAMER_APP QUIET IMPORTED_TARGET gstreamer-app-1.0>=1.20)
+    if (GSTREAMER_APP_FOUND)
+        target_sources(yolov8_camera PRIVATE rtsp_output.cpp)
+        target_compile_definitions(yolov8_camera PRIVATE ENABLE_SHARED_RTSP)
+        target_link_libraries(yolov8_camera PRIVATE PkgConfig::GSTREAMER_APP)
+    else()
+        message(STATUS "RTSP only: shared capture requires gstreamer-app-1.0 >= 1.20")
+    endif()
 endif()
 
 option(ENABLE_RECORDING "Build the GStreamer MP4 event recording mode" OFF)

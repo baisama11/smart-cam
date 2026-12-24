@@ -3,11 +3,12 @@
  * @brief 加载一次检测模型，根据启动参数选择单帧检测、网页服务或 RTSP。
  *
  * 追踪浏览器画面时，从 main 进入 run_mjpeg_server，再看 VideoPipeline::run。
- * RTSP 由 GStreamer 单独采集，也复用 Detector 的检测和绘制接口。
+ * 单独的 --rtsp 由 GStreamer 采集。与网页组合使用时共用 VideoPipeline 的画面。
  */
 #include "camera.h"
 #include "detection.h"
 #include "image_utils.h"
+#include "live_output.h"
 #include "mjpeg_server.h"
 #ifdef ENABLE_RTSP
 #include "rtsp_stream.h"
@@ -63,13 +64,32 @@ bool detect_and_save(const char *input, bool camera_input, Detector &detector)
  */
 int main(int argc, char *argv[])
 {
-    const bool mjpeg = argc == 4 && std::strcmp(argv[3], "--mjpeg") == 0;
-    const bool rtsp = argc == 4 && std::strcmp(argv[3], "--rtsp") == 0;
-    const bool events = (argc == 4 || argc == 5) && std::strcmp(argv[3], "--events") == 0;
-    if (argc != 3 && !mjpeg && !rtsp && !events) {
+    // --mjpeg 与 --events 选择网页模式，--rtsp 可单独运行或与其中一个组合。
+    bool mjpeg = false;
+    bool events = false;
+    bool rtsp = false;
+    const char *directory = nullptr;
+    bool valid = argc >= 3;
+    for (int i = 3; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--rtsp") == 0 && !rtsp) {
+            rtsp = true;
+        } else if (std::strcmp(argv[i], "--mjpeg") == 0 && !mjpeg && !events) {
+            mjpeg = true;
+        } else if (std::strcmp(argv[i], "--events") == 0 && !mjpeg && !events) {
+            events = true;
+            directory = "recordings";
+            if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) {
+                directory = argv[++i];
+            }
+        } else {
+            valid = false;
+            break;
+        }
+    }
+    if (!valid) {
         std::fprintf(stderr,
                      "Usage: %s <model.rknn> </dev/videoN or image path> "
-                     "[--mjpeg | --rtsp | --events [recordings_directory]]\n",
+                     "[--mjpeg | --events [recordings_directory]] [--rtsp]\n",
                      argv[0]);
         return EXIT_FAILURE;
     }
@@ -81,12 +101,17 @@ int main(int argc, char *argv[])
     }
 #ifndef ENABLE_RTSP
     if (rtsp) {
-        std::fprintf(stderr,
-                     "This build uses --mjpeg. Rebuild with -DENABLE_RTSP=ON for --rtsp.\n");
+        std::fprintf(stderr, "Rebuild with ENABLE_RTSP=ON to use --rtsp.\n");
         return EXIT_FAILURE;
     }
 #endif
 
+#if defined(ENABLE_RTSP) && !defined(ENABLE_SHARED_RTSP)
+    if (rtsp && (mjpeg || events)) {
+        std::fprintf(stderr, "Shared RTSP needs gstreamer-app-1.0 >= 1.20 at build time.\n");
+        return EXIT_FAILURE;
+    }
+#endif
 #ifndef ENABLE_RECORDING
     if (events) {
         std::fprintf(stderr, "Rebuild with ENABLE_RECORDING=ON to use --events.\n");
@@ -101,9 +126,18 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
     if (mjpeg || events) {
-        // 两个模式共用网页服务。传入目录才创建录像管线所需的运行环境。
-        const char *directory = events ? (argc == 5 ? argv[4] : "recordings") : nullptr;
-        return run_mjpeg_server(argv[2], *detector, directory) ? EXIT_SUCCESS : EXIT_FAILURE;
+        // 先启动可选直播模块，网页服务回收采集线程后再销毁它。
+        std::unique_ptr<LiveOutput> live;
+#ifdef ENABLE_SHARED_RTSP
+        if (rtsp) {
+            live = start_rtsp_output();
+            if (!live) {
+                return EXIT_FAILURE;
+            }
+        }
+#endif
+        return run_mjpeg_server(argv[2], *detector, directory, live.get()) ? EXIT_SUCCESS
+                                                                           : EXIT_FAILURE;
     }
 #ifdef ENABLE_RTSP
     if (rtsp) {

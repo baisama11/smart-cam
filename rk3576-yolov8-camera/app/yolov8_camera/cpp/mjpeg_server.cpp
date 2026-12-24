@@ -235,7 +235,8 @@ void handle_client(UniqueFd socket, Preview &preview, std::thread &viewer, Event
 } // namespace
 
 // 服务入口。先准备可选录像器、监听套接字和压缩器，再启动采集和 HTTP 请求循环。
-bool run_mjpeg_server(const char *device, Detector &detector, const char *recordings_directory)
+bool run_mjpeg_server(const char *device, Detector &detector, const char *recordings_directory,
+                      LiveOutput *live)
 {
     EventRecorder *recorder = nullptr;
 #ifdef ENABLE_RECORDING
@@ -268,7 +269,7 @@ bool run_mjpeg_server(const char *device, Detector &detector, const char *record
     sigaction(SIGTERM, &action, nullptr);
 
     // 服务负责线程的启停，采集和重试由 VideoPipeline 负责。
-    VideoPipeline pipeline(detector, preview, recorder, stopping);
+    VideoPipeline pipeline(detector, preview, recorder, stopping, live);
     std::thread capture(&VideoPipeline::run, &pipeline, device);
     std::thread viewer;
     std::printf("Open http://<board-ip>:%hu/ in your browser. Press Ctrl+C to stop.\n", kPort);

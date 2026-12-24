@@ -1,5 +1,7 @@
 # YOLOv8 相机应用
 
+[架构说明](../../docs/architecture.md)介绍模块职责与资源生存期。[工程 README](../../README.md)提供完整主机检查命令。下文保留单项测试的调试命令。
+
 ## 浏览器连续预览
 
 在开发板终端进入从 WSL 复制来的部署目录，执行：
@@ -14,16 +16,15 @@
 
 ## 谁决定何时采集
 
-[网页服务](cpp/mjpeg_server.cpp) 管理连接和线程，在观看连接建立或结束时更新 `preview.active`。[VideoPipeline](cpp/video_pipeline.cpp) 读取这个状态和录像器配置，决定何时打开或释放相机。服务退出时两种模式都会停止。
+用下面的表格检查[组合模式](../../docs/architecture.md)的开关流行为。等待服务检测到断开后再判断是否停采。
 
-| 使用场景 | 取帧和检测 | 生成预览 JPEG | 录像 |
-| --- | --- | --- | --- |
-| 普通预览，没人观看 | 暂停 | 否 | 关闭 |
-| 普通预览，有人观看 | 继续 | 是 | 关闭 |
-| 事件模式，没人观看 | 继续 | 否 | 按需录制 |
-| 事件模式，有人观看 | 继续 | 是 | 按需录制 |
-
-从 `VideoPipeline::run()` 看整体流程。每次开流由 `capture_stream()` 创建一个 Camera，检测一次后把同一张 RGB 图像按需交给 [录像器](cpp/event_recorder.cpp) 和 [预览编码器](cpp/preview/preview.cpp)。读帧或检测失败时先释放相机、结束当前录像，仍有采集需求才重试。预览断开以服务检测到连接结束为准。
+| 组合模式 | 取帧和检测 | 预览 JPEG | 直播 H.264 | 录像 |
+| --- | --- | --- | --- | --- |
+| `--mjpeg --rtsp`，无人观看 | 暂停 | 否 | 否 | 关闭 |
+| `--mjpeg --rtsp`，只开网页 | 继续 | 是 | 否 | 关闭 |
+| `--mjpeg --rtsp`，只开 VLC | 继续 | 否 | 是 | 关闭 |
+| `--mjpeg --rtsp`，两边都看 | 继续 | 是 | 是 | 关闭 |
+| `--events --rtsp` | 持续检测 | 网页观看时 | 直播请求时 | 手动或事件触发 |
 
 ## 预览帧如何从采集线程交给发送线程
 
@@ -64,14 +65,15 @@ YOLOV8_COLOR_CONVERT=cpu ./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg
 
 ## 录像和 RTSP 如何使用 GStreamer
 
-[main.cpp](cpp/main.cpp) 每次启动选择一种模式。即使编译时同时启用两项功能，当前程序也不会同时录像和推送 RTSP。
+[main.cpp](cpp/main.cpp) 中，`--mjpeg` 和 `--events` 二选一，两者都可以追加 `--rtsp`。单独使用 `--rtsp` 时保留原来的独立采集入口。
 
 | 模式 | 谁提供画面 | 什么时候启动 | 编码后送到哪里 |
 | --- | --- | --- | --- |
 | [事件录像](cpp/event_recorder.cpp) | VideoPipeline 完成检测和画框，经 `appsrc` 送入 RGB 图像 | 持续检测，手动请求或人物事件触发时开始写文件 | H.264 → MP4 封装 → 本地文件 |
-| [RTSP 直播](cpp/rtsp_stream.cpp) | `v4l2src` 采集，检测回调在编码前画框 | 服务先监听，客户端请求媒体时创建播放管线 | H.264 → RTP 打包 → RTSP 客户端 |
+| [组合模式直播](cpp/rtsp_output.cpp) | VideoPipeline 把带框 RGB 交给 `appsrc` | 播放器请求媒体时开始供帧，最后一个会话释放后结束供帧 | H.264 → RTP 打包 → RTSP 客户端 |
+| [独立 RTSP 直播](cpp/rtsp_stream.cpp) | `v4l2src` 采集，检测回调在编码前画框 | 服务先监听，客户端请求媒体时创建播放管线 | H.264 → RTP 打包 → RTSP 客户端 |
 
-两条路径使用同一个 [启动检查函数](cpp/gst_pipeline_check.h)，分别试建各自的管线后释放。检查通过只表明能创建所需组件。相机能否开流、MP4 能否完整播放、客户端能否重连仍要分别验证。
+三条路径使用同一个 [启动检查函数](cpp/gst_pipeline_check.h)，分别试建各自的管线后释放。检查通过只表明能创建所需组件。相机能否开流、MP4 能否完整播放、客户端能否重连仍要分别验证。
 
 在安装 GStreamer 核心开发库的 WSL 中，从工程根目录运行自测。测试故意触发两次缺少插件的错误，最后应输出 `GStreamer pipeline checks passed`。
 
@@ -91,7 +93,39 @@ g++ -std=c++11 -Wall -Wextra -Iapp/yolov8_camera/cpp \
 ./yolov8_camera model/yolov8.rknn /dev/video11 --rtsp
 ```
 
-在 VLC 中打开 `rtsp://板子IP:8554/camera`。
+在 VLC 中使用 RTSP over TCP 打开 `rtsp://板子IP:8554/camera`。
+
+### 同时预览、录像和直播
+
+在工程根目录编译组合版。构建需要 GStreamer App 1.20 或更新版本和以上 RTSP 开发库，板上还需 `rtph264pay` 和下文列出的录像插件。WSL 交叉编译同样需要目标 sysroot。缺少所需插件或监听端口被占用时，程序会在启动时报告失败。
+
+```sh
+ENABLE_RTSP=ON ENABLE_RECORDING=ON bash build-linux.sh -t rk3576 -a aarch64 -d yolov8_camera
+```
+
+在板端部署目录中运行一条命令即可。要按需采集且不录像，把 `--events` 换成 `--mjpeg`。无需再启动第二个相机进程。
+
+```sh
+./yolov8_camera model/yolov8.rknn /dev/video11 --events --rtsp
+```
+
+### 板端验收
+
+记录板型、系统版本、设备节点、程序参数和端口。为避免自动触发人物录像，手动测试时让镜头避开人物，确认没有正在录制的片段。使用移动物体或可见时钟判断画面是否在更新。
+
+| 操作 | 预期行为 |
+| --- | --- |
+| `--mjpeg --rtsp` 启动，先不开网页，仅用 VLC 连接 | 有首帧和检测画面。断开最后一个客户端后采集停止，重连能恢复 |
+| 网页和 VLC 同时观看，再关掉一端 | 另一端继续播放。先后打开两个 VLC 时，退出一个也不应中断另一个 |
+| 停止上述服务，改用 `--events --rtsp`。网页开始录制 10 秒，约第 3 秒关 VLC 后重连 | 网页持续更新，VLC 能恢复，期间不应出现因断开引起的相机重开 |
+| 待上一段完成，再录一段。先关 VLC，再于约第 3 秒关闭网页，10 秒后重新打开 | 列表新增一段完整手动录像。回放到结尾，确认关闭后画面仍在更新 |
+| 用 Ctrl+C 停服后重新启动 | 原进程退出，端口和相机可再次使用 |
+
+记录实际录像文件的时长和回放结果。有 FFmpeg 工具时，用 `ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=codec_name,duration,nb_read_frames 文件名.mp4` 核对。时长应接近 10 秒，按实际帧率解释帧数。缺少板端结果时，在评审中标明未测项。
+
+### 多客户端和运行稳定性
+
+在同一局域网用两个播放器接入，先关闭其中一个，再关闭最后一个。重复连接、断开和手动录像，记录持续时长、客户端数、失败次数和异常日志。长时间观察时，比较相同负载下进程的内存、线程数及打开的描述符数量，确认录像能正常收尾，检查磁盘余量。记录实际测试时长，短测结果不能推断长期稳定性。
 
 ## 人物事件录像与网页回放
 

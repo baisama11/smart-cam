@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  host-checks:
+    name: host checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y g++ pkg-config clang-format \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+
+      - name: Run host checks
+        run: bash rk3576-yolov8-camera/scripts/check-host.sh
+
+  arm64-build:
+    name: ARM64 default build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install ARM64 cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y cmake make g++-aarch64-linux-gnu
+
+      - name: Build and check the default deployment package
+        working-directory: rk3576-yolov8-camera
+        run: |
+          bash build-linux.sh -t rk3576 -a aarch64 -d yolov8_camera
+          package=install/rk3576_linux_aarch64/yolov8_camera
+          test -x "$package/yolov8_camera"
+          test -s "$package/lib/librknnrt.so"
+          test -s "$package/model/yolov8.rknn"
+          aarch64-linux-gnu-readelf -h "$package/yolov8_camera" | grep -E 'Machine: +AArch64'

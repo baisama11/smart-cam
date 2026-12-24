@@ -26,7 +26,10 @@ jobs:
       - name: Install host test dependencies
         run: |
           sudo apt-get update
+          # ubuntu-22.04 runner 自带的 libunwind-14-dev 与 libgstreamer1.0-dev
+          # 依赖的 libunwind-dev 冲突；显式一并安装，让 apt 替换冲突包。
           sudo apt-get install --no-install-recommends -y g++ pkg-config clang-format \
+            libunwind-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav

@@ -9,7 +9,16 @@
 </head>
 
 <body>
-    <img src="/stream.mjpg" alt="Camera preview" style="max-width:100%;height:auto">
+    <img id="preview" alt="Camera preview" style="max-width:100%;height:auto">
+    <script>
+        const preview = document.getElementById('preview');
+        function connectPreview() {
+            // 同一 URL 的 MJPEG 响应可能被浏览器复用，每次连接都加时间戳强制新请求。
+            preview.src = '/stream.mjpg?t=' + Date.now();
+        }
+        preview.addEventListener('error', () => setTimeout(connectPreview, 2500));
+        connectPreview();
+    </script>
 </body>
 
 </html>

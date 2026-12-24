@@ -19,12 +19,13 @@
 namespace {
 
 // 直播独立编码。队列满时丢弃等待中的旧帧，采集线程不等待播放器消费。
+// x264enc 已提供 SPS/PPS。禁止打包器在同一 IDR 帧的切片之间重复插入，避免解码器误判帧边界。
 constexpr char kPipeline[] =
     "( appsrc name=frames is-live=true format=time do-timestamp=true block=false "
     "max-bytes=0 max-buffers=1 leaky-type=downstream "
     "! videoconvert ! video/x-raw,format=I420 "
     "! x264enc name=encoder tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=30 "
-    "! rtph264pay name=pay0 pt=96 config-interval=-1 )";
+    "! rtph264pay name=pay0 pt=96 config-interval=0 )";
 
 // 一次媒体会话对应一个输入端。只有采集线程调用 push，重连后用首帧重新协商尺寸。
 struct Session {

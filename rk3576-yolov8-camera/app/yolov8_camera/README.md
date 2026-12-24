@@ -12,6 +12,8 @@
 
 电脑与开发板连在同一个局域网。用 `hostname -I` 查询板子地址，在电脑浏览器打开 `http://板子IP:8080/`。页面打开后开始采集，浏览器会持续刷新带检测框的画面。默认支持一个观看连接，按 `Ctrl+C` 停止服务。
 
+页面加载和出错重连时都会给流地址加时间戳，避免浏览器复用同一 URL 的旧 MJPEG 响应；连接失败后约 2.5 秒重试，不需要勾选 DevTools 的“禁用缓存”。
+
 程序请求 ISP 的 1280×720 NV12 输出，以驱动实际返回的分辨率为准。节点编号变化时，用 `v4l2-ctl --list-devices` 查找 `rkisp_mainpath` 对应的设备。
 
 ## 谁决定何时采集
@@ -120,6 +122,7 @@ ENABLE_RTSP=ON ENABLE_RECORDING=ON bash build-linux.sh -t rk3576 -a aarch64 -d y
 | 停止上述服务，改用 `--events --rtsp`。网页开始录制 10 秒，约第 3 秒关 VLC 后重连 | 网页持续更新，VLC 能恢复，期间不应出现因断开引起的相机重开 |
 | 待上一段完成，再录一段。先关 VLC，再于约第 3 秒关闭网页，10 秒后重新打开 | 列表新增一段完整手动录像。回放到结尾，确认关闭后画面仍在更新 |
 | 用 Ctrl+C 停服后重新启动 | 原进程退出，端口和相机可再次使用 |
+| 不勾选 DevTools 的“禁用缓存”直接刷新 `http://板子IP:8080/` | 预览持续更新；关闭标签页再打开也能重新连接 |
 
 记录实际录像文件的时长和回放结果。有 FFmpeg 工具时，用 `ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=codec_name,duration,nb_read_frames 文件名.mp4` 核对。时长应接近 10 秒，按实际帧率解释帧数。缺少板端结果时，在评审中标明未测项。
 

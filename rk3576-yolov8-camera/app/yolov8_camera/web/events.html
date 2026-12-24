@@ -121,7 +121,7 @@
 <main>
     <section>
         <h2>实时预览</h2>
-        <img id="preview" src="/stream.mjpg" alt="带检测框的实时画面">
+        <img id="preview" alt="带检测框的实时画面">
     </section>
     <section>
         <div class="actions">
@@ -177,9 +177,12 @@
         }
     }
 
-    preview.addEventListener('error', () => {
-        setTimeout(() => { preview.src = '/stream.mjpg?' + Date.now(); }, 2500);
-    });
+    function connectPreview() {
+        // 同一 URL 的 MJPEG 响应可能被浏览器复用，每次连接都加时间戳强制新请求。
+        preview.src = '/stream.mjpg?t=' + Date.now();
+    }
+    preview.addEventListener('error', () => setTimeout(connectPreview, 2500));
+    connectPreview();
     record.onclick = async () => {
         record.disabled = true;
         try {

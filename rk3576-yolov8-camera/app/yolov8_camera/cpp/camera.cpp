@@ -61,6 +61,8 @@ void Camera::close()
         ::close(fd_);
         fd_ = -1;
     }
+    // 只有关闭采集流才释放像素存储。单独释放 RGA 句柄后，CPU 还可能继续写入。
+    rgb_.clear();
     streaming_ = false;
     timed_out_ = false;
     rga_reported_ = false;
@@ -118,10 +120,11 @@ bool Camera::open(const char *device)
     const auto ycbcr = multiplanar_ ? multi.ycbcr_enc : single.ycbcr_enc;
     const auto quantization = multiplanar_ ? multi.quantization : single.quantization;
     stride_ = multiplanar_ ? multi.plane_fmt[0].bytesperline : single.bytesperline;
-    const std::size_t size = static_cast<std::size_t>(width) * height * 3;
+    // 图像接口使用 int 长度，先校验乘法上限，再计算有效字节数。
+    constexpr std::size_t kMaxBytes = std::numeric_limits<int>::max();
     if (fourcc != V4L2_PIX_FMT_NV12 || (multiplanar_ && multi.num_planes != 1) || width == 0 ||
         height == 0 || width % 2 != 0 || height % 2 != 0 || stride_ < width ||
-        size > std::numeric_limits<int>::max()) {
+        width > kMaxBytes / 3 / height) {
         std::fprintf(stderr, "%s did not negotiate a supported packed NV12 format\n", device);
         return false;
     }
@@ -132,7 +135,12 @@ bool Camera::open(const char *device)
         (quantization == V4L2_QUANTIZATION_DEFAULT && color_space == V4L2_COLORSPACE_JPEG);
     bt709_ = ycbcr == V4L2_YCBCR_ENC_709 ||
              (ycbcr == V4L2_YCBCR_ENC_DEFAULT && color_space == V4L2_COLORSPACE_REC709);
-    rgb_.resize(size);
+    const std::size_t bytes = static_cast<std::size_t>(width) * height * 3;
+    if (!rgb_.allocate(bytes)) {
+        std::fprintf(stderr, "Cannot allocate page-aligned RGB buffer (%zu bytes)\n", bytes);
+        close();
+        return false;
+    }
 
     // 申请 4 个缓冲区。驱动通过 request.count 返回实际可用数量。
     v4l2_requestbuffers request{};
@@ -280,6 +288,7 @@ void Camera::init_rga_conversion()
         return;
     }
 
+    // 只注册像素区。导入后保持地址不变，运行时回退到 CPU 也复用这块内存。
     rga_rgb_handle_ = importbuffer_virtualaddr(rgb_.data(), static_cast<int>(rgb_.size()));
     if (!rga_rgb_handle_) {
         std::fprintf(stderr, "[camera] NV12 -> RGB: CPU (cannot import RGB buffer into RGA)\n");

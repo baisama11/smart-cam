@@ -24,13 +24,14 @@ namespace {
 
 // queue 只保留一帧等待处理，满时丢弃旧帧以减少预览延迟。
 // overlay 是检测回调的挂载点。回调在 RGB 上画框，再转 I420、编码 H.264、打包为 RTP。
+// x264enc 已提供 SPS/PPS。禁止打包器在同一 IDR 帧的切片之间重复插入，避免解码器误判帧边界。
 constexpr char kPipeline[] =
     "( v4l2src name=camera ! video/x-raw,width=1280,height=720 ! "
     "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! "
     "videoconvert ! video/x-raw,format=RGB ! identity name=overlay ! "
     "videoconvert ! video/x-raw,format=I420 ! "
     "x264enc name=encoder tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=30 ! "
-    "rtph264pay name=pay0 pt=96 config-interval=-1 )";
+    "rtph264pay name=pay0 pt=96 config-interval=0 )";
 
 // 媒体工厂创建管线时读取此配置，回调解绑时由销毁函数释放。
 struct StreamConfig {

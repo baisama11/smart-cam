@@ -177,6 +177,7 @@ RGA（Raster Graphic Accelerator）是瑞芯微 SoC 里的 2D 图形硬件，能
 - **RGA 净收益只有 8ms**：转色省 14ms，但 detect_draw 反向慢 5ms，且 FPS 受相机限制不变。
 - **重开设备救不了断流**：`rkisp_stream_stop` 超时后视频节点已卡死，需要重启板子。
 - **README 死链**：指向不存在的 `docs/model-zoo-yolov8/README.md`，已删除。
+- **浏览器复用旧 MJPEG 响应**：重新打开 `/stream.mjpg` 时 Chrome 可能复用缓存的旧流而不发新请求，看起来像没有画面，勾选 DevTools 的“禁用缓存”才能恢复。页面现在每次连接都加 `?t=时间戳`，服务端仍然只按问号前的路径路由。
 
 ## 10. 待办
 

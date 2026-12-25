@@ -18,6 +18,8 @@
 #include "rknn_api.h"
 #include "common.h"
 
+#include <stddef.h>
+
 #if defined(RV1106_1103)
 typedef struct {
     char *dma_buf_virt_addr;
@@ -46,6 +48,7 @@ typedef struct {
     int model_channel;
     int model_width;
     int model_height;
+    int model_input_bytes; // 初始化时校验并计算的单帧 RGB888 字节数。
     bool is_quant;
 } rknn_app_context_t;
 
@@ -66,10 +69,13 @@ int release_yolov8_model(rknn_app_context_t *app_ctx);
  * @brief 对一帧图像执行等比缩放补边、RKNN 推理和检测框解码。
  * @param[in] app_ctx 已初始化的模型上下文，同一上下文的推理调用须串行执行。
  * @param[in] img 待检测的原图，调用方在推理期间保持像素有效。
+ * @param[out] input_buffer 调用方独占的可写 RGB 空间，只在本次调用期间借用。
+ * @param[in] input_capacity 缓冲区容量（字节），至少为 model_input_bytes。
  * @param[out] od_results 原图坐标下的检测框、类别和置信度。
  * @return 成功返回 0，预处理或 RKNN 调用失败返回负值。目标数见 od_results->count。
  */
 int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img,
+                           unsigned char *input_buffer, size_t input_capacity,
                            object_detect_result_list *od_results);
 
 #endif //_RKNN_DEMO_YOLOV8_H_

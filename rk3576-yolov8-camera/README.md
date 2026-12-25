@@ -47,10 +47,23 @@ bash scripts/check-host.sh
 | [preview_channel_test](app/yolov8_camera/tests/preview_channel_test.cpp) | 预览交接和停止唤醒 |
 | [gst_pipeline_check_test](app/yolov8_camera/tests/gst_pipeline_check_test.cpp) | 正常与缺失插件的管线创建。两次故意缺失插件的提示是预期输出 |
 | [http_test](app/yolov8_camera/tests/http_test.cpp) 与 [tcp_test](app/yolov8_camera/tests/tcp_test.cpp) | 请求、文件响应、连接和描述符管理 |
+| [rgb_buffer_test](app/yolov8_camera/tests/rgb_buffer_test.cpp) | 页对齐、有效像素长度、独立实例、失败后保留原帧、反复分配和释放 |
 | [video_pipeline_test](app/yolov8_camera/tests/video_pipeline_test.cpp) | 按需采集、故意注入一次读帧失败后的恢复、直播与网页断开后的实际录像 |
 | clang-format | 检查应用目录内的 C++ 源文件和头文件，不写回 |
 
 最后一项视频测试链接正式的 VideoPipeline 和 EventRecorder。模拟相机、检测器、预览与直播端点，实际进行 H.264 编码、MP4 封装和解码。约第 1 秒让直播交付失败，约第 3 秒关闭预览。检查相机没有重开，文件约 10 秒，前段黑帧之后能解码出预览断开后的白帧。临时录像在本轮检查后清理。测试不依赖固定的断开帧数。
+
+可在工程根目录为 RGB 缓冲区单独启用 AddressSanitizer 和 UndefinedBehaviorSanitizer。此项检查主机分配、访问和释放，无法观察板端硬件写入或检测落在同一分配内的所有越界。
+
+```sh
+mkdir -p build/host-tests
+g++ -std=c++11 -g -O1 -Wall -Wextra -Werror -Iapp/yolov8_camera/cpp \
+    -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all \
+    app/yolov8_camera/tests/rgb_buffer_test.cpp -o build/host-tests/rgb_buffer_asan && \
+    ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ./build/host-tests/rgb_buffer_asan
+```
+
+按[相机 RGB 缓冲区验收](app/yolov8_camera/README.md#验收相机-rgb-缓冲区)单独复测组合模式。
 
 [CI](../.github/workflows/ci.yml) 复用主机脚本，另一个任务构建并检查默认 ARM64 部署包。这两项检查不覆盖可选组合版的目标库兼容性、物理摄像头、NPU 和真实播放器。按[板端验收](app/yolov8_camera/README.md#板端验收)另外确认。单项测试的调试命令也在应用说明中。
 

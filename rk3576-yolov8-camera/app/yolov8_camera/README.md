@@ -54,6 +54,52 @@ YOLOV8_COLOR_CONVERT=cpu ./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg
 
 对比板端 `[perf]` 的 `nv12_to_rgb` 和 FPS，并检查浏览器画面的颜色。
 
+## 验收相机 RGB 缓冲区
+
+用同一块板、摄像头、模型、分辨率和场景。先按[工程说明](../../README.md#改动后的本机检查)运行主机测试。以下两轮分别放在新的部署目录，保留旧程序作对照。每轮只启动一个相机进程，记录程序版本、参数、开流顺序、运行时长和完整日志。改动依据见[决策 0007](../../docs/decisions/0007-camera-rgb-buffer.md)。
+
+### 第一步，复测 RGA 转色和 CPU 缩放
+
+在 WSL 工程根目录运行，先设置 `RK3576_SYSROOT`。使用独立构建目录，只有 C 源文件定义 `DISABLE_RGA`，相机的 C++ 转色仍优先走 RGA。本轮去掉实验版逐帧检查，保留页对齐和预留空间。
+
+```sh
+(
+    set -eu
+    build="$PWD/build/rgb-cpu-letterbox"
+    cmake -S "$PWD/app/yolov8_camera/cpp" -B "$build" \
+        -DCMAKE_BUILD_TYPE=Release -DENABLE_RTSP=ON -DENABLE_RECORDING=ON \
+        -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/rk3576-linux-aarch64.cmake" \
+        -DRK3576_SYSROOT="${RK3576_SYSROOT:?请设置 ARM64 sysroot}" \
+        -DCMAKE_C_FLAGS:STRING=-DDISABLE_RGA -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+    cmake --build "$build" --parallel 4
+    cmake --install "$build" --prefix "$PWD/install/yolov8_camera-rgb-cpu-letterbox"
+)
+```
+
+传输整个 `install/yolov8_camera-rgb-cpu-letterbox` 目录，在板端该目录内运行。
+
+```sh
+unset YOLOV8_COLOR_CONVERT
+./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg --rtsp
+```
+
+先确认同一轮有 `[camera] NV12 -> RGB: RGA` 和 `convert image use cpu`。前者属于相机转色，后者属于模型缩放补边。打开浏览器和 VLC，维持两端同时播放至少 5 分钟，再交换接入顺序复测。中途降级到 CPU 的轮次不能计入 RGA 验收。若再次出现堆错误、进程中止或画面失效，记录首次异常前后的日志和调用栈，暂停下一步。
+
+### 第二步，恢复默认缩放路径
+
+按[组合版构建步骤](#同时预览录像和直播)使用 `build-linux.sh`，保持 RTSP 和录像功能开启。使用普通版的独立构建目录，避免带入上一步的 C 编译选项。模型缩放按原逻辑选择硬件或 CPU。以下次数和时长是本次验收目标，实际结果另记。
+
+| 场景 | 通过条件 |
+| --- | --- |
+| `--mjpeg --rtsp` 单客户端 | 仅浏览器、仅 VLC 各 10 分钟，独立出首帧，检测框和画面持续更新。单独启动 `--rtsp` 会走另一条采集路径，不能代替此项 |
+| 两种接入顺序 | 先浏览器和先 VLC 各双路播放至少 30 分钟，关闭任一端，另一端继续更新 |
+| 反复打开和关闭 | 在同一进程内让两端全部断开再重连 20 次，确认可重新开流。另做 20 次进程停止和重启，相机和端口均可复用 |
+| 录像并发 | 按[板端验收](#板端验收)使用 `--events --rtsp` 录制 10 段 MP4。逐段完整回放，时长接近 10 秒，断开客户端后画面仍更新，完成后无残留临时片段 |
+| CPU 对照 | 给双路启动命令加 `YOLOV8_COLOR_CONVERT=cpu`，确认 CPU 模式提示和两端画面正常。强制 CPU 仅验证该路径，未模拟运行中硬件失败 |
+| 长时间运行 | 取消强制 CPU，双路连续播放至少 2 小时。按[稳定性步骤](#多客户端和运行稳定性)记录同负载样本，无持续内存增长、非预期停流、堆错误或进程中止 |
+
+性能在普通版、1280×720、相机 15 FPS、RGA 转色、双路稳定观看时比较。跳过预热和重连窗口，连续保留 10 组每组 100 帧的 `[perf]`。本次目标为平均发送帧率至少 14.5 FPS，平均 `nv12_to_rgb` 不超过 3 ms，期间无转色回退。发送帧率仅代表 MJPEG，另看 VLC 是否持续播放。记录未通过或未执行的项目。即使全部通过，也只能说明在上述负载和时长内未复现。
+
 ## 单帧验证
 
 下面的命令分别用测试图片和摄像头取一帧检测。每次输出都保存为 `out.png`。
@@ -62,6 +108,26 @@ YOLOV8_COLOR_CONVERT=cpu ./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg
 ./yolov8_camera model/yolov8.rknn model/bus.jpg
 ./yolov8_camera model/yolov8.rknn /dev/video11
 ```
+
+## 验证模型输入复用
+
+1. 在同一块板上用相同模型和 `bus.jpg` 对比改动前后的目标类别、数量、位置与输出图。先另存旧的 `out.png`，下次运行会覆盖它。
+2. 运行 `./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg --rtsp`。先开网页，再接入 VLC。重启进程后交换顺序。两次都要检查首帧、画框和双路持续更新，全部断开后在同一进程内重连，参考[板端验收](#板端验收)。
+3. 需要测耗时时，保持分辨率、场景、构建选项和客户端数一致。跳过预热组，记录同样数量的 `[perf]` 统计，分别比较 `detect` 和 FPS。记录运行时长和异常，短时间运行正常不能排除偶发崩溃。
+
+可选检查需带调试符号的程序和 GDB。停止其他相机进程，从部署目录执行 `gdb --args ./yolov8_camera model/yolov8.rknn /dev/video11 --mjpeg`。在 GDB 中执行 `break inference_yolov8_model` 和 `run`，再打开网页触发采集。首次命中后依次执行以下命令，`continue` 后等下一帧再次命中。
+
+```gdb
+set $first = input_buffer
+print input_capacity
+continue
+print input_buffer == $first
+print input_capacity
+disable
+continue
+```
+
+当前 640×640 RGB 模型两次应显示 `1228800`，地址比较为真。结合[源码](cpp/detection.cpp)确认仅在启动时调整容器大小，单看地址相同也可能是分配器复用了地址。断点会暂停采集，不用这次运行测性能。
 
 ## 录像和 RTSP 如何使用 GStreamer
 

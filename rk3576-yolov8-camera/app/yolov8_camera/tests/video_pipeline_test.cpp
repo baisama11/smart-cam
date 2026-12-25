@@ -9,6 +9,7 @@
 
 #include <gst/app/gstappsink.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -172,8 +173,10 @@ void test_recording(const char *directory)
 // 主机替身只实现调度器用到的接口，沿用真实头文件，避免在产品代码中引入测试分支。
 bool Camera::open(const char *)
 {
+    width_ = 160;
+    height_ = 96;
     ++opens;
-    return true;
+    return rgb_.allocate(static_cast<std::size_t>(width_) * height_ * 3);
 }
 
 Camera::~Camera()
@@ -188,9 +191,15 @@ bool Camera::read(image_buffer_t &image, CameraFrameTiming *)
     }
     std::this_thread::sleep_for(microseconds(1000000 / kFps));
     ++frames;
-    constexpr int w = 160, h = 96;
-    rgb_.assign(w * h * 3, preview.active.load() ? 0 : 255);
-    image = {w, h, w, h, IMAGE_FORMAT_RGB888, rgb_.data(), int(rgb_.size()), -1};
+    std::fill_n(rgb_.data(), rgb_.size(), preview.active.load() ? 0 : 255);
+    image = {width_,
+             height_,
+             width_,
+             height_,
+             IMAGE_FORMAT_RGB888,
+             rgb_.data(),
+             static_cast<int>(rgb_.size()),
+             -1};
     return true;
 }
 

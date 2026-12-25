@@ -25,21 +25,21 @@ mkdir -p "$out"
 common=(-std=c++11 -Wall -Wextra -Werror -I"$root/app/yolov8_camera/cpp")
 mapfile -t gst_flags < <(pkg-config --cflags --libs gstreamer-1.0 | tr ' ' '\n')
 
-echo "[1/6] preview_channel_test"
+echo "[1/7] preview_channel_test"
 "$cxx" "${common[@]}" -pthread \
     app/yolov8_camera/tests/preview_channel_test.cpp \
     app/yolov8_camera/cpp/preview/preview_channel.cpp \
     -o "$out/preview_channel_test"
 timeout 60s "$out/preview_channel_test"
 
-echo "[2/6] gst_pipeline_check_test"
+echo "[2/7] gst_pipeline_check_test"
 "$cxx" "${common[@]}" \
     app/yolov8_camera/tests/gst_pipeline_check_test.cpp \
     "${gst_flags[@]}" \
     -o "$out/gst_pipeline_check_test"
 timeout 60s "$out/gst_pipeline_check_test"
 
-echo "[3/6] http_test"
+echo "[3/7] http_test"
 "$cxx" "${common[@]}" -DENABLE_RECORDING \
     app/yolov8_camera/tests/http_test.cpp \
     app/yolov8_camera/cpp/network/http.cpp \
@@ -47,14 +47,18 @@ echo "[3/6] http_test"
     -o "$out/http_test"
 timeout 60s "$out/http_test"
 
-echo "[4/6] tcp_test"
+echo "[4/7] tcp_test"
 "$cxx" "${common[@]}" -pthread \
     app/yolov8_camera/tests/tcp_test.cpp \
     app/yolov8_camera/cpp/network/tcp.cpp \
     -o "$out/tcp_test"
 timeout 8s "$out/tcp_test"
 
-echo "[5/6] video_pipeline_test"
+echo "[5/7] rgb_buffer_test"
+"$cxx" "${common[@]}" app/yolov8_camera/tests/rgb_buffer_test.cpp -o "$out/rgb_buffer_test"
+timeout 60s "$out/rgb_buffer_test"
+
+echo "[6/7] video_pipeline_test"
 gst_modules=('gstreamer-app-1.0 >= 1.20' gstreamer-video-1.0)
 if ! pkg-config --exists "${gst_modules[@]}"; then
     echo "录像回归需要 GStreamer App 1.20+ 和 Video 开发库，安装说明见工程 README。" >&2
@@ -76,7 +80,7 @@ if compgen -G "$clip_dir/*.mp4.part" >/dev/null; then
     exit 1
 fi
 
-echo "[6/6] clang-format"
+echo "[7/7] clang-format"
 format_bin="${CLANG_FORMAT:-clang-format}"
 if ! command -v "$format_bin" >/dev/null 2>&1; then
     echo "找不到 $format_bin，无法检查 C++ 格式。" >&2

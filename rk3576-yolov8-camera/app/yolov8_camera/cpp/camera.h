@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "rgb_buffer.h"
 #include "im2d_version.h"
 #include "im2d_type.h"
 
@@ -82,5 +83,5 @@ private:
     rga_buffer_handle_t rga_rgb_handle_ = 0;
     bool rga_reported_ = false;
     std::vector<Buffer> buffers_;
-    std::vector<unsigned char> rgb_;
+    RgbBuffer rgb_;
 };

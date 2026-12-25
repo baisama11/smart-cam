@@ -1,6 +1,6 @@
 # RK3576 摄像头链路笔记
 
-> 对应代码：`b9b18a2`（RGA 转色 + 采集超时重开）
+> 原始测量对应 `b9b18a2`（RGA 转色 + 采集超时重开）。第 5、6 节补充了当前实现，历史性能数据没有重新测量。
 > 板卡：LubanCat（RK3576）+ OV8858，路径 `/dev/video11`
 
 ## 1. 系统概览
@@ -93,6 +93,8 @@ RGA（Raster Graphic Accelerator）是瑞芯微 SoC 里的 2D 图形硬件，能
 
 ### 5.3 代码结构
 
+当前 Camera 在开流时分配 [RgbBuffer](../../app/yolov8_camera/cpp/rgb_buffer.h)。1280×720 的有效区为 2,764,800 字节。页对齐只改变起点，两侧预留空间不算入行跨度或有效长度。RGA 和 CPU 写入同一有效区，回退时仍保留像素，关流才释放。详见[决策 0007](../decisions/0007-camera-rgb-buffer.md)。
+
 - `init_rga_conversion()`：只在 `open()` 时执行一次。输出 `rgb_` 用 `importbuffer_virtualaddr` 注册；每个采集缓冲 `VIDIOC_EXPBUF` → `importbuffer_fd`；任一步失败就回滚并整场用 CPU。
 - `convert_rgb_rga()`：每帧一次。用真实 `stride_` 包装源缓冲，目标按宽度紧密排列；按 `bt709_`/`full_range_` 选 `IM_YUV_TO_RGB_*` 模式。
 - `release_rga_conversion()`：`close()`、析构、运行时降级时调用。
@@ -100,7 +102,7 @@ RGA（Raster Graphic Accelerator）是瑞芯微 SoC 里的 2D 图形硬件，能
 ### 5.4 关键行为与限制
 
 - **只在 `offset == 0` 时走 RGA**：句柄绑定 DMA-BUF 起点，`data_offset` 非 0 会读错，此时打印提示并降级；
-- **失败即永久降级**：`imcvtcolor` 报错一次后释放全部句柄，本次运行不再尝试；
+- `imcvtcolor` 失败后释放转色句柄，本次开流后续帧使用 CPU。重新开流时会重新选择转色方式。
 - **`sync=1` 每帧同步等待**，不能和推理/编码流水重叠；
 - **BT.709 + full range 被排除**（保守做法，RGA 其实支持）；
 - 强制 CPU：`YOLOV8_COLOR_CONVERT=cpu ./yolov8_camera ...`；
@@ -109,13 +111,15 @@ RGA（Raster Graphic Accelerator）是瑞芯微 SoC 里的 2D 图形硬件，能
 ## 6. 推理链路
 
 ```
-相机 NV12 ──转色──▶ RGB888 ──letterbox(CPU 缩放+补边)──▶ 640×640 ──RKNN──▶ 后处理(NMS) ──▶ 画框(CPU) ──▶ JPEG
+相机 NV12 ──转色──▶ RGB888 ──letterbox(缩放+补边)──▶ 640×640 ──RKNN──▶ 后处理(NMS) ──▶ 画框(CPU) ──▶ JPEG
 ```
 
 - letterbox 把 1280×720 按比例缩到模型输入尺寸，空白处填 114；
 - 后处理把坐标按 `letter_box` 的 `scale` 和 `x_pad/y_pad` 还原回原图；
 - 画框是 CPU 逐像素写，框数量少，开销很小；
-- 整条链路单线程串行：取帧 → 转色 → 推理 → 画框 → 编码 → 发送。
+- 组合模式下采集线程完成取帧、转色、推理、画框和按需分发。预览发送使用独立线程，详见[架构说明](../architecture.md)。
+
+采集转色和模型缩放可以分别使用 RGA。`YOLOV8_COLOR_CONVERT=cpu` 只控制 Camera。默认构建的 [image_utils.c](../../utils/image_utils.c) 在满足条件时尝试 RGA 缩放补边，失败可回退 CPU。仅在 C 源文件编译时定义 `DISABLE_RGA` 可单独切换模型缩放。对照时按[验收步骤](../../app/yolov8_camera/README.md#验收相机-rgb-缓冲区)分别检查两条路径。
 
 ## 7. 性能
 
